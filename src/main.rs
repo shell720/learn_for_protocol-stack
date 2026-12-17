@@ -2,18 +2,18 @@ use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 use libc;
 
-const TAP_FILENAME: &str = "/dev/net/tun";
+const TUNTAP_FILENAME: &str = "/dev/net/tun";
 
 fn main() {
     println!("Hello, protocol stack development!");
 
-    let fd = OpenOptions::new().read(true).write(true).open(TAP_FILENAME).unwrap();
+    let tuntap_file = OpenOptions::new().read(true).write(true).open(TUNTAP_FILENAME).unwrap();
     assert_eq!(40, std::mem::size_of::<Ifreq>());
 
     let mut ifreq = Ifreq::new("tap0" ,(libc::IFF_TAP | libc::IFF_NO_PI) as u16);
 
     let ret = unsafe{
-        libc::ioctl(fd.as_raw_fd(), libc::TUNSETIFF, &mut ifreq)
+        libc::ioctl(tuntap_file.as_raw_fd(), libc::TUNSETIFF, &mut ifreq)
     };
     if ret <0{
         panic!("TUNSETIFF failed: {}", std::io::Error::last_os_error());
