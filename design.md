@@ -9,7 +9,10 @@
 ### 知見
 - TAPは/dev/net/tunを通じてユーザプロセスとの間でパケットの送受信処理を行う(物理NIC用のドライバは物理NICとの間でパケットの送受信処理を行う)　。VPNとかVMとかに使われる。
 https://docs.kernel.org/networking/tuntap.html
-- TAPはL2、TUNはL3用。vethは両端がカーネルレイヤー用。
+- TAPはL2、TUNはL3用。vethは両端がカーネルレイヤー用
+- #[repr(C)]は、構造体について、Cと同じようにする。フィールドの並びを勝手に並び替えないようにする
+- ifreqは、インターフェース設定のリクエストをカーネルに送るための構造体　
+https://man7.org/linux/man-pages/man7/netdevice.7.html
 
 ## step2
 ### 目標
