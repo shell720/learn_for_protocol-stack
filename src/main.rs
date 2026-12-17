@@ -1,8 +1,8 @@
-use std::fs::OpenOptions;
-use std::os::fd::AsRawFd;
-use std::io::Read;
-use std::fs::File;
 use libc;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::fd::AsRawFd;
 
 const TUNTAP_FILENAME: &str = "/dev/net/tun";
 
@@ -20,21 +20,24 @@ fn main() {
 }
 
 #[repr(C)]
-struct Ifreq{
+struct Ifreq {
     ifreq_name: [u8; 16],
     flags: u16,
     _pad: [u8; 22], // man 7 netdeviceのifreqの定義が40Byteなので、パディンクして合わせる。あとalignが2になるが一旦気にしない。
 }
 
-impl Ifreq{
-    fn new(name: &str, flags: u16) -> Self{ 
+impl Ifreq {
+    fn new(name: &str, flags: u16) -> Self {
         let name_as_byte = name.as_bytes();
-        assert!(name_as_byte.len()<16, "interface name must be shorter than 16 bytes");
+        assert!(
+            name_as_byte.len() < 16,
+            "interface name must be shorter than 16 bytes"
+        );
 
-        let mut ifr_name = [0; 16]; 
+        let mut ifr_name = [0; 16];
         ifr_name[0..name_as_byte.len()].copy_from_slice(name_as_byte);
-        
-        Ifreq{
+
+        Ifreq {
             ifreq_name: ifr_name,
             flags: flags,
             _pad: [0; 22],
@@ -42,26 +45,26 @@ impl Ifreq{
     }
 }
 
-fn open_tap(name: &str) -> std::io::Result<File>{
-    // open + TUNSETIFF
-    // unsafeもここに
-    let mut tuntap_file = OpenOptions::new().read(true).write(true).open(TUNTAP_FILENAME)?; //?で伝播
+fn open_tap(name: &str) -> std::io::Result<File> {
+    //tapデバイスを触る準備wo
+    let mut tuntap_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(TUNTAP_FILENAME)?; //?で伝播
     assert_eq!(40, std::mem::size_of::<Ifreq>());
 
-    let mut ifreq = Ifreq::new(name ,(libc::IFF_TAP | libc::IFF_NO_PI) as u16);
+    let mut ifreq = Ifreq::new(name, (libc::IFF_TAP | libc::IFF_NO_PI) as u16);
 
-    let ret = unsafe{
-        libc::ioctl(tuntap_file.as_raw_fd(), libc::TUNSETIFF, &mut ifreq)
-    };
-    if ret <0{
+    let ret = unsafe { libc::ioctl(tuntap_file.as_raw_fd(), libc::TUNSETIFF, &mut ifreq) };
+    if ret < 0 {
         return Err(std::io::Error::last_os_error()); //panicから変更
-    } //ここまでで、tapデバイスを触る準備が出来た
+    } 
 
     Ok(tuntap_file)
 }
 
-fn hexdump(buf: &[u8]){
-    for b in buf{
+fn hexdump(buf: &[u8]) {
+    for b in buf {
         print!("{:02x} ", b);
     }
     println!();
