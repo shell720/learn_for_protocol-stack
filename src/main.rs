@@ -15,7 +15,7 @@ fn main() {
     let mut frame: [u8; 1514] = [0; 1514]; // MTU1500+ Ethernetヘッダの14Byte
     loop {
         let n = tuntap_file.read(&mut frame).expect("tuntap read failed");
-        hexdump(&frame[..n])
+        hexdump(&frame[..n]);
     }
 }
 
@@ -46,8 +46,8 @@ impl Ifreq {
 }
 
 fn open_tap(name: &str) -> std::io::Result<File> {
-    //tapデバイスを触る準備wo
-    let mut tuntap_file = OpenOptions::new()
+    //tapデバイスを触る準備をする関数
+    let tuntap_file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(TUNTAP_FILENAME)?; //?で伝播
