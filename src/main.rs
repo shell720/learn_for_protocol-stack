@@ -1,25 +1,15 @@
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 use std::io::Read;
+use std::fs::File;
 use libc;
 
 const TUNTAP_FILENAME: &str = "/dev/net/tun";
 
 fn main() {
     println!("Hello, protocol stack development!");
+    let mut tuntap_file = open_tap("tap0").expect("open_tap failed");
 
-    let mut tuntap_file = OpenOptions::new().read(true).write(true).open(TUNTAP_FILENAME).expect("failed to open /dev/net/tun");
-    assert_eq!(40, std::mem::size_of::<Ifreq>());
-
-    let mut ifreq = Ifreq::new("tap0" ,(libc::IFF_TAP | libc::IFF_NO_PI) as u16);
-
-    let ret = unsafe{
-        libc::ioctl(tuntap_file.as_raw_fd(), libc::TUNSETIFF, &mut ifreq)
-    };
-    if ret <0{
-        panic!("TUNSETIFF failed: {}", std::io::Error::last_os_error());
-    } //ここまでで、tapデバイスを触る準備が出来た
-    
     //step2
     // readのたびに受け取れるのは、1つのethernetフレームのようなので、それの準備
     let mut frame: [u8; 1514] = [0; 1514]; // MTU1500+ Ethernetヘッダの14Byte
@@ -52,9 +42,27 @@ impl Ifreq{
     }
 }
 
+fn open_tap(name: &str) -> std::io::Result<File>{
+    // open + TUNSETIFF
+    // unsafeもここに
+    let mut tuntap_file = OpenOptions::new().read(true).write(true).open(TUNTAP_FILENAME)?; //?で伝播
+    assert_eq!(40, std::mem::size_of::<Ifreq>());
+
+    let mut ifreq = Ifreq::new(name ,(libc::IFF_TAP | libc::IFF_NO_PI) as u16);
+
+    let ret = unsafe{
+        libc::ioctl(tuntap_file.as_raw_fd(), libc::TUNSETIFF, &mut ifreq)
+    };
+    if ret <0{
+        return Err(std::io::Error::last_os_error()); //panicから変更
+    } //ここまでで、tapデバイスを触る準備が出来た
+
+    Ok(tuntap_file)
+}
+
 fn hexdump(buf: &[u8]){
-    for b in &frame[..n]{
-            print!("{:02x} ", b);
-        }
+    for b in buf{
+        print!("{:02x} ", b);
+    }
     println!();
 }
