@@ -13,6 +13,7 @@ https://docs.kernel.org/networking/tuntap.html
 - #[repr(C)]は、構造体について、Cと同じようにする。フィールドの並びを勝手に並び替えないようにする
 - ifreqは、インターフェース設定のリクエストをカーネルに送るための構造体　
 https://man7.org/linux/man-pages/man7/netdevice.7.html
+- IFF_NO_PIは、TUN向けの仕様で、Ethernetヘッダにある情報と重複する部分なし(no packet info)で渡してってことらしい
 
 ## step2
 ### 目標
