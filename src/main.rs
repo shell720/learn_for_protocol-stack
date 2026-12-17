@@ -14,8 +14,8 @@ fn main() {
     // readのたびに受け取れるのは、1つのethernetフレームのようなので、それの準備
     let mut frame: [u8; 1514] = [0; 1514]; // MTU1500+ Ethernetヘッダの14Byte
     loop {
-        let n = tuntap_file.read(&mut frame).expect("tuntap read failed");
-        hexdump(&frame[..n]);
+        let _n = tuntap_file.read(&mut frame).expect("tuntap read failed");
+        //_hexdump(&frame[..n]); //for debug
     }
 }
 
@@ -63,7 +63,7 @@ fn open_tap(name: &str) -> std::io::Result<File> {
     Ok(tuntap_file)
 }
 
-fn hexdump(buf: &[u8]) {
+fn _hexdump(buf: &[u8]) {
     for b in buf {
         print!("{:02x} ", b);
     }
