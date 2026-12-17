@@ -8,7 +8,7 @@ const TUNTAP_FILENAME: &str = "/dev/net/tun";
 fn main() {
     println!("Hello, protocol stack development!");
 
-    let mut tuntap_file = OpenOptions::new().read(true).write(true).open(TUNTAP_FILENAME).unwrap();
+    let mut tuntap_file = OpenOptions::new().read(true).write(true).open(TUNTAP_FILENAME).expect("failed to open /dev/net/tun");
     assert_eq!(40, std::mem::size_of::<Ifreq>());
 
     let mut ifreq = Ifreq::new("tap0" ,(libc::IFF_TAP | libc::IFF_NO_PI) as u16);
@@ -24,11 +24,8 @@ fn main() {
     // readのたびに受け取れるのは、1つのethernetフレームのようなので、それの準備
     let mut frame: [u8; 1514] = [0; 1514]; // MTU1500+ Ethernetヘッダの14Byte
     loop {
-        let n = tuntap_file.read(&mut frame).unwrap();
-        for b in &frame[..n]{
-            print!("{:02x} ", b);
-        }
-        println!();
+        let n = tuntap_file.read(&mut frame).expect("tuntap read failed");
+        hexdump(&frame[..n])
     }
 }
 
@@ -53,4 +50,11 @@ impl Ifreq{
             _pad: [0; 22],
         }
     }
+}
+
+fn hexdump(buf: &[u8]){
+    for b in &frame[..n]{
+            print!("{:02x} ", b);
+        }
+    println!();
 }
