@@ -10,7 +10,7 @@ fn main() {
     let fd = OpenOptions::new().read(true).write(true).open(TAP_FILENAME).unwrap();
     assert_eq!(40, std::mem::size_of::<Ifreq>());
 
-    let mut ifreq = Ifreq::new((libc::IFF_TAP | libc::IFF_NO_PI) as u16);
+    let mut ifreq = Ifreq::new("tap0" ,(libc::IFF_TAP | libc::IFF_NO_PI) as u16);
 
     let ret = unsafe{
         libc::ioctl(fd.as_raw_fd(), libc::TUNSETIFF, &mut ifreq)
@@ -30,10 +30,12 @@ struct Ifreq{
 }
 
 impl Ifreq{
+    fn new(name: &str, flags: u16) -> Self{ 
+        let name_as_byte = name.as_bytes();
+        assert!(name_as_byte.len()<16, "interface name must be shorter than 16 bytes");
 
-    fn new(flags: u16) -> Self{
-        let mut ifr_name = [0; 16];
-        ifr_name[0..4].copy_from_slice(b"tap0"); 
+        let mut ifr_name = [0; 16]; 
+        ifr_name[0..name_as_byte.len()].copy_from_slice(name_as_byte);
         
         Ifreq{
             ifreq_name: ifr_name,
