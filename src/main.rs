@@ -9,6 +9,8 @@ const TUNTAP_FILENAME: &str = "/dev/net/tun";
 const MYIPV4: [u8; 4] = [192, 0, 2, 2];
 const MYMAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 const ETHER_TYPE_ARP: u16 = 0x0806;
+const ETHER_TYPE_IP: u16 = 0x0800;
+const IP_PROTOCOL_ICMP: u8 = 1;
 
 fn main() {
     println!("Hello, protocol stack development!");
@@ -29,6 +31,13 @@ fn main() {
                         let reply = build_arpreply(&request, MYMAC);
                         let bytes = serialize_arp(&reply);
                         tuntap_file.write_all(&bytes).expect("write failed");
+                    }
+                }
+            }
+            ETHER_TYPE_IP => {
+                if let Some(request) = deserialize_ip(&frame[14..n]) {
+                    if request.header.dst == MYIPV4 && request.header.protocol == IP_PROTOCOL_ICMP{
+                        _hexdump(&frame[14..n]);
                     }
                 }
             }
@@ -97,6 +106,7 @@ struct ArpFrame {
 }
 
 fn deserialize_arp(buf: &[u8]) -> Option<ArpFrame> {
+    //ipv4前提だったり、hwType確認してなかったりの手抜き部分あり
     //let dstMAC = buf[0..6];
     //let srcMAC = buf[6..12];
     //let ethertype = u16::from_be_bytes(buf[12..14].try_into().unwrap());
@@ -154,4 +164,57 @@ fn build_arpreply(request: &ArpFrame, eth_src: [u8; 6]) -> ArpFrame {
         tha: request.sha,
         tpa: request.spa,
     }
+}
+
+struct IpHeader {
+    ttl: u8,
+    protocol: u8,
+    src: [u8; 4],
+    dst: [u8; 4],
+    // checksum
+}
+
+struct IpPacket<'a> {
+    header: IpHeader,
+    payload: &'a [u8],
+}
+
+fn deserialize_ip(buf: &[u8]) -> Option<IpPacket> {
+    if buf.len() < 20 {
+        return None;
+    }
+    // ping想定して、versionはv4、IHLは不要なヘッダーはなく、fragmentはされていない想定
+    // コメントしているフィールドもPingなので今は使わない想定。
+    let version = buf[0] >> 4;
+    let ihl = buf[0] & 0x0f;
+
+    if version != 4 || ihl != 5 {
+        return None;
+    }
+
+    //let _dscp = buf[1];
+    let total_len = u16::from_be_bytes(buf[2..4].try_into().unwrap());
+    //let _id = u16::from_be_bytes(buf[4..6].try_into().unwrap());
+    let flags_fragment = u16::from_be_bytes(buf[6..8].try_into().unwrap());
+    let ttl = buf[8];
+    let protocol = buf[9];
+    //let _checksum = u16::from_be_bytes(buf[10..12].try_into().unwrap());
+    let src: [u8; 4] = buf[12..16].try_into().unwrap();
+    let dst: [u8; 4] = buf[16..20].try_into().unwrap();
+
+    if flags_fragment & 0x3fff != 0 {
+        return None;
+    }
+    if total_len < 20 || total_len as usize > buf.len() {
+        return None;
+    }
+    Some(IpPacket {
+        header: IpHeader {
+            ttl,
+            protocol,
+            src,
+            dst,
+        },
+        payload: &buf[20..total_len as usize],
+    })
 }

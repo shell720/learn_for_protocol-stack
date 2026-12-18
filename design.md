@@ -48,6 +48,7 @@ https://man7.org/linux/man-pages/man7/netdevice.7.html
 ### 実装物
 - ipかARPの判定が出来るように、まずEtherTypeを確認しmatchする
 - EtherType以降をserializeするようにする。
+- ethernet側でパディングしていて、ip側で確認できるtotal lengthからの想定よりも、Frameは大きくなっている可能性がある
 
 ## step5
 ### 目標
