@@ -45,6 +45,9 @@ https://man7.org/linux/man-pages/man7/netdevice.7.html
 ## step4
 ### 目標
 ホストから ping <仮想IP> を打つと、応答（Reply）が返ってくる
+### 実装物
+- ipかARPの判定が出来るように、まずEtherTypeを確認しmatchする
+- EtherType以降をserializeするようにする。
 
 ## step5
 ### 目標

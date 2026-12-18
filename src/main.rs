@@ -8,27 +8,31 @@ use std::os::fd::AsRawFd;
 const TUNTAP_FILENAME: &str = "/dev/net/tun";
 const MYIPV4: [u8; 4] = [192, 0, 2, 2];
 const MYMAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+const ETHER_TYPE_ARP: u16 = 0x0806;
 
 fn main() {
     println!("Hello, protocol stack development!");
     let mut tuntap_file = open_tap("tap0").expect("open_tap failed");
 
-    //step2
-    // readのたびに受け取れるのは、1つのethernetフレームのようなので、それの準備
     let mut frame: [u8; 1514] = [0; 1514]; // MTU1500+ Ethernetヘッダの14Byte
     loop {
         let n = tuntap_file.read(&mut frame).expect("tuntap read failed");
         //_hexdump(&frame[..n]); //for debug
-        if n < 42 {
+        if n < 14 {
             continue;
         }
-
-        if let Some(request) = deserialize_arp(&frame[..n]) {
-            if request.operation == 1 && request.tpa == MYIPV4 {
-                let reply = build_arpreply(&request, MYMAC);
-                let bytes = serialize_arp(&reply);
-                tuntap_file.write_all(&bytes).expect("write failed");
+        let ethertype = u16::from_be_bytes(frame[12..14].try_into().unwrap());
+        match ethertype {
+            ETHER_TYPE_ARP => {
+                if let Some(request) = deserialize_arp(&frame[14..n]) {
+                    if request.operation == 1 && request.tpa == MYIPV4 {
+                        let reply = build_arpreply(&request, MYMAC);
+                        let bytes = serialize_arp(&reply);
+                        tuntap_file.write_all(&bytes).expect("write failed");
+                    }
+                }
             }
+            _ => continue,
         }
     }
 }
@@ -95,24 +99,25 @@ struct ArpFrame {
 fn deserialize_arp(buf: &[u8]) -> Option<ArpFrame> {
     //let dstMAC = buf[0..6];
     //let srcMAC = buf[6..12];
-    let ethertype = u16::from_be_bytes(buf[12..14].try_into().unwrap());
-    //let hwType = buf[14..16];
-    //let protocolType = buf[16..18];
-    let hw_addr_len = buf[18];
-    let protocol_addr_len = buf[19];
-    let operationcode = u16::from_be_bytes(buf[20..22].try_into().unwrap());
+    //let ethertype = u16::from_be_bytes(buf[12..14].try_into().unwrap());
 
-    if ethertype != 0x0806 {
+    //14ずれる
+    if buf.len() < 28 {
         return None;
     }
+    //let hwType = buf[0..2];
+    //let protocolType = buf[2..4];
+    let hw_addr_len = buf[4];
+    let protocol_addr_len = buf[5];
+    let operationcode = u16::from_be_bytes(buf[6..8].try_into().unwrap());
 
     if hw_addr_len != 6 || protocol_addr_len != 4 {
         return None;
     }
-    let srcmac = buf[22..28].try_into().unwrap();
-    let srcip = buf[28..32].try_into().unwrap();
-    let dstmac = buf[32..38].try_into().unwrap();
-    let dstip = buf[38..42].try_into().unwrap();
+    let srcmac = buf[8..14].try_into().unwrap();
+    let srcip = buf[14..18].try_into().unwrap();
+    let dstmac = buf[18..24].try_into().unwrap();
+    let dstip = buf[24..28].try_into().unwrap();
 
     Some(ArpFrame {
         operation: operationcode,
@@ -127,7 +132,7 @@ fn serialize_arp(frame: &ArpFrame) -> [u8; 42] {
     let mut res = [0u8; 42];
     res[0..6].copy_from_slice(&frame.tha);
     res[6..12].copy_from_slice(&frame.sha);
-    res[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+    res[12..14].copy_from_slice(&ETHER_TYPE_ARP.to_be_bytes());
     res[14..16].copy_from_slice(&0x0001u16.to_be_bytes());
     res[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
     res[18] = 6;
