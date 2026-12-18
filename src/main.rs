@@ -11,6 +11,8 @@ const MYMAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 const ETHER_TYPE_ARP: u16 = 0x0806;
 const ETHER_TYPE_IP: u16 = 0x0800;
 const IP_PROTOCOL_ICMP: u8 = 1;
+const ICMP_TYPE_ECHO_REQUEST: u8 = 8;
+const ICMP_TYPE_ECHO_REPLY: u8 = 0;
 
 fn main() {
     println!("Hello, protocol stack development!");
@@ -24,6 +26,8 @@ fn main() {
             continue;
         }
         let ethertype = u16::from_be_bytes(frame[12..14].try_into().unwrap());
+        let _dstmac: [u8; 6] = frame[0..6].try_into().unwrap();
+        let srcmac: [u8; 6] = frame[6..12].try_into().unwrap();
         match ethertype {
             ETHER_TYPE_ARP => {
                 if let Some(request) = deserialize_arp(&frame[14..n]) {
@@ -35,9 +39,29 @@ fn main() {
                 }
             }
             ETHER_TYPE_IP => {
-                if let Some(request) = deserialize_ip(&frame[14..n]) {
-                    if request.header.dst == MYIPV4 && request.header.protocol == IP_PROTOCOL_ICMP{
-                        _hexdump(&frame[14..n]);
+                if let Some(packet) = deserialize_ip(&frame[14..n]) {
+                    if packet.header.dst == MYIPV4 && packet.header.protocol == IP_PROTOCOL_ICMP {
+                        if let Some(icmp) = deserialize_icmp(packet.payload) {
+                            if icmp.icmp_type == ICMP_TYPE_ECHO_REQUEST {
+                                //_hexdump(packet.payload); // for debug
+                                let reply = icmp_reply(&icmp).with_checksum();
+                                let icmp_bytes = serialize_icmp(&reply);
+
+                                let reply_pkt = IpPacket {
+                                    header: ip_header_for_reply(&packet),
+                                    payload: &icmp_bytes,
+                                }
+                                .with_checksum();
+                                let ip_bytes = serialize_ip(&reply_pkt.header, reply_pkt.payload);
+
+                                let mut out = Vec::with_capacity(14 + ip_bytes.len());
+                                out.extend_from_slice(&srcmac);
+                                out.extend_from_slice(&MYMAC);
+                                out.extend_from_slice(&ETHER_TYPE_IP.to_be_bytes());
+                                out.extend_from_slice(&ip_bytes);
+                                tuntap_file.write_all(&out).expect("write failed");
+                            }
+                        }
                     }
                 }
             }
@@ -169,9 +193,9 @@ fn build_arpreply(request: &ArpFrame, eth_src: [u8; 6]) -> ArpFrame {
 struct IpHeader {
     ttl: u8,
     protocol: u8,
+    checksum: u16,
     src: [u8; 4],
     dst: [u8; 4],
-    // checksum
 }
 
 struct IpPacket<'a> {
@@ -179,7 +203,16 @@ struct IpPacket<'a> {
     payload: &'a [u8],
 }
 
-fn deserialize_ip(buf: &[u8]) -> Option<IpPacket> {
+impl<'a> IpPacket<'a> {
+    //checksumのものが計算したくて呼び出す前提
+    fn with_checksum(mut self) -> Self {
+        let bytes = serialize_ip(&self.header, self.payload);
+        self.header.checksum = checksum(&bytes[..20]);
+        self
+    }
+}
+
+fn deserialize_ip(buf: &[u8]) -> Option<IpPacket<'_>> {
     if buf.len() < 20 {
         return None;
     }
@@ -198,7 +231,7 @@ fn deserialize_ip(buf: &[u8]) -> Option<IpPacket> {
     let flags_fragment = u16::from_be_bytes(buf[6..8].try_into().unwrap());
     let ttl = buf[8];
     let protocol = buf[9];
-    //let _checksum = u16::from_be_bytes(buf[10..12].try_into().unwrap());
+    let checksum = u16::from_be_bytes(buf[10..12].try_into().unwrap());
     let src: [u8; 4] = buf[12..16].try_into().unwrap();
     let dst: [u8; 4] = buf[16..20].try_into().unwrap();
 
@@ -212,9 +245,118 @@ fn deserialize_ip(buf: &[u8]) -> Option<IpPacket> {
         header: IpHeader {
             ttl,
             protocol,
+            checksum,
             src,
             dst,
         },
         payload: &buf[20..total_len as usize],
     })
+}
+
+fn serialize_ip(header: &IpHeader, payload: &[u8]) -> Vec<u8> {
+    let mut res = Vec::with_capacity(20 + payload.len());
+    res.push(0x45); // version=4, IHL=5
+    res.push(0x00); // DSCP/ECN
+    res.extend_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
+    res.extend_from_slice(&0x0000u16.to_be_bytes());
+    res.extend_from_slice(&0x0000u16.to_be_bytes());
+    res.push(header.ttl);
+    res.push(header.protocol);
+    res.extend_from_slice(&header.checksum.to_be_bytes());
+    res.extend_from_slice(&header.src);
+    res.extend_from_slice(&header.dst);
+    res.extend_from_slice(payload);
+    res
+}
+
+// checksum は未設定で、それ以外の情報は埋める
+fn ip_header_for_reply(request: &IpPacket) -> IpHeader {
+    IpHeader {
+        ttl: 64, // いったん固定値
+        protocol: IP_PROTOCOL_ICMP,
+        checksum: 0,
+        src: request.header.dst,
+        dst: request.header.src,
+    }
+}
+
+struct IcmpMessage<'a> {
+    icmp_type: u8,
+    code: u8,
+    checksum: u16,
+    id: u16,
+    seq: u16,
+    data: &'a [u8],
+}
+impl<'a> IcmpMessage<'a> {
+    //checksumのものが計算したくて呼び出す前提
+    fn with_checksum(mut self) -> Self {
+        self.checksum = checksum(&serialize_icmp(&self));
+        self
+    }
+}
+
+fn deserialize_icmp(buf: &[u8]) -> Option<IcmpMessage<'_>> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let icmp_type = buf[0];
+    let code = buf[1];
+    let checksum = u16::from_be_bytes(buf[2..4].try_into().unwrap());
+    let id = u16::from_be_bytes(buf[4..6].try_into().unwrap());
+    let seq = u16::from_be_bytes(buf[6..8].try_into().unwrap());
+
+    Some(IcmpMessage {
+        icmp_type,
+        code,
+        checksum,
+        id,
+        seq,
+        data: &buf[8..],
+    })
+}
+
+fn serialize_icmp(msg: &IcmpMessage) -> Vec<u8> {
+    let mut res = Vec::with_capacity(8 + msg.data.len());
+    res.push(msg.icmp_type);
+    res.push(msg.code);
+    res.extend_from_slice(&msg.checksum.to_be_bytes());
+    res.extend_from_slice(&msg.id.to_be_bytes());
+    res.extend_from_slice(&msg.seq.to_be_bytes());
+    res.extend_from_slice(msg.data);
+    res
+}
+
+//　checksum は未設定で、それ以外の情報は埋める
+fn icmp_reply<'a>(request: &IcmpMessage<'a>) -> IcmpMessage<'a> {
+    IcmpMessage {
+        icmp_type: ICMP_TYPE_ECHO_REPLY,
+        code: request.code,
+        checksum: 0,
+        id: request.id,
+        seq: request.seq,
+        data: request.data,
+    }
+}
+
+/// RFC 1071
+fn checksum(buf: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        sum += u16::from_be_bytes([buf[i], buf[i + 1]]) as u32;
+        i += 2;
+    }
+    // 奇数バイトのときの処理
+    if i < buf.len() {
+        sum += (buf[i] as u32) << 8;
+    }
+
+    // 16ビットを超えた桁上がりを下位に折り返す（1の補数和）
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+
+    !(sum as u16)
 }
