@@ -2,10 +2,12 @@ use libc;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Read;
+use std::io::Write;
 use std::os::fd::AsRawFd;
 
 const TUNTAP_FILENAME: &str = "/dev/net/tun";
 const MYIPV4: [u8; 4] = [192, 0, 2, 2];
+const MYMAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 
 fn main() {
     println!("Hello, protocol stack development!");
@@ -21,8 +23,12 @@ fn main() {
             continue;
         }
 
-        if is_arp_frame_for_me(&frame[..n]) {
-            _hexdump(&frame[..n]);
+        if let Some(request) = deserialize_arp(&frame[..n]) {
+            if request.operation == 1 && request.tpa == MYIPV4 {
+                let reply = build_arpreply(&request, MYMAC);
+                let bytes = serialize_arp(&reply);
+                tuntap_file.write_all(&bytes).expect("write failed");
+            }
         }
     }
 }
@@ -78,7 +84,15 @@ fn _hexdump(buf: &[u8]) {
     println!();
 }
 
-fn is_arp_frame_for_me(buf: &[u8])->bool {
+struct ArpFrame {
+    operation: u16,
+    sha: [u8; 6],
+    spa: [u8; 4],
+    tha: [u8; 6],
+    tpa: [u8; 4],
+}
+
+fn deserialize_arp(buf: &[u8]) -> Option<ArpFrame> {
     //let dstMAC = buf[0..6];
     //let srcMAC = buf[6..12];
     let ethertype = u16::from_be_bytes(buf[12..14].try_into().unwrap());
@@ -88,14 +102,51 @@ fn is_arp_frame_for_me(buf: &[u8])->bool {
     let protocol_addr_len = buf[19];
     let operationcode = u16::from_be_bytes(buf[20..22].try_into().unwrap());
 
-    if hw_addr_len != 6 || protocol_addr_len != 4{
-        return false;
+    if ethertype != 0x0806 {
+        return None;
     }
-    //let srcMac = buf[22..28];
-    //let srcIp = buf[28..32];
-    //let dstMac = buf[32..38];
-    let dstip = &buf[38..42];
 
+    if hw_addr_len != 6 || protocol_addr_len != 4 {
+        return None;
+    }
+    let srcmac = buf[22..28].try_into().unwrap();
+    let srcip = buf[28..32].try_into().unwrap();
+    let dstmac = buf[32..38].try_into().unwrap();
+    let dstip = buf[38..42].try_into().unwrap();
 
-    ethertype == 0x0806 && operationcode == 0x1 && dstip == MYIPV4
+    Some(ArpFrame {
+        operation: operationcode,
+        sha: srcmac,
+        spa: srcip,
+        tha: dstmac,
+        tpa: dstip,
+    })
+}
+
+fn serialize_arp(frame: &ArpFrame) -> [u8; 42] {
+    let mut res = [0u8; 42];
+    res[0..6].copy_from_slice(&frame.tha);
+    res[6..12].copy_from_slice(&frame.sha);
+    res[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+    res[14..16].copy_from_slice(&0x0001u16.to_be_bytes());
+    res[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+    res[18] = 6;
+    res[19] = 4;
+    res[20..22].copy_from_slice(&frame.operation.to_be_bytes());
+    res[22..28].copy_from_slice(&frame.sha);
+    res[28..32].copy_from_slice(&frame.spa);
+    res[32..38].copy_from_slice(&frame.tha);
+    res[38..42].copy_from_slice(&frame.tpa);
+
+    res
+}
+
+fn build_arpreply(request: &ArpFrame, eth_src: [u8; 6]) -> ArpFrame {
+    ArpFrame {
+        operation: 0x2,
+        sha: eth_src,
+        spa: MYIPV4,
+        tha: request.sha,
+        tpa: request.spa,
+    }
 }

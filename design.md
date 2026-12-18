@@ -40,6 +40,7 @@ https://man7.org/linux/man-pages/man7/netdevice.7.html
 - 返答のパケットを作って、writeで送る
 ### 知見
 - from big-endian bytes（big-endian のバイト列から数値を作る）
+- Rustでは、スライスへの代入はできない
 
 ## step4
 ### 目標
