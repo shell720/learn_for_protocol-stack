@@ -35,6 +35,11 @@ https://man7.org/linux/man-pages/man7/netdevice.7.html
 ### 目標
 ホストからTAPデバイスにarpingを打つと、自作プログラムで持つ仮想MACアドレスが返ってくる
 （MACはtap0にカーネルが割り当てたものをSIOCGIFHWADDRで取得してもよい）
+### 実装物
+- 受け取ったFrameをパース（deserialize）していく。ethernet typeがARPかどうか、IPが決めたものか
+- 返答のパケットを作って、writeで送る
+### 知見
+- from big-endian bytes（big-endian のバイト列から数値を作る）
 
 ## step4
 ### 目標
