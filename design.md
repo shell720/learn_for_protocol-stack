@@ -49,6 +49,7 @@ https://man7.org/linux/man-pages/man7/netdevice.7.html
 - ipかARPの判定が出来るように、まずEtherTypeを確認しmatchする
 - EtherType以降をserializeするようにする。
 - ethernet側でパディングしていて、ip側で確認できるtotal lengthからの想定よりも、Frameは大きくなっている可能性がある
+- serializeは、ネットワークに流す用のデータを作るものってニュアンスとしておく（checksumも、ネットワーク用のデータにしないといけないから、checksum前にserialize使うのは仕方ないよね。という意味で）
 
 ## step5
 ### 目標
