@@ -29,7 +29,6 @@ fn main() {
         if let Err(e) = lo.poll(&mut stack) {
             println!("poll error: {e}");
         }
-        
     }
 }
 
@@ -59,12 +58,15 @@ impl Ifreq {
     }
 }
 
+// protocoltypeにarpが来たらどう処理するか
 fn arp_input(stack: &mut Stack, dev: &mut dyn Nic, payload: &[u8]) -> std::io::Result<()> {
     if let Some(request) = deserialize_arp(&payload) {
         stack.note_mac(request.spa, request.sha);
 
         if request.operation == 1 && request.tpa == MYIPV4 {
-            let Some(my_mac) = dev.mac() else { return Ok(()) }; // MACを持たないデバイスには応えられない（正常系の早期リターン）
+            let Some(my_mac) = dev.mac() else {
+                return Ok(());
+            }; // MACを持たないデバイスには応えられない（正常系の早期リターン）
             let payload = serialize_arp_payload(&arp_reply(&request, my_mac));
             let out = dev.build_l2(ETHER_TYPE_ARP, &payload, request.sha)?;
             dev.tx(&out)?;
@@ -73,7 +75,7 @@ fn arp_input(stack: &mut Stack, dev: &mut dyn Nic, payload: &[u8]) -> std::io::R
     Ok(())
 }
 
-// protocoltypeにipが来たらどうするか
+// protocoltypeにipが来たらどう処理するか
 fn ip_input(stack: &mut Stack, dev: &mut dyn Nic, payload: &[u8]) -> std::io::Result<()> {
     if let Some(packet) = deserialize_ip(payload) {
         if packet.header.dst == MYIPV4 && packet.header.protocol == IP_PROTOCOL_ICMP {
@@ -150,11 +152,14 @@ impl Stack {
         }
         None
     }
-
-
 }
 
-fn dispatcher(stack: &mut Stack, dev: &mut dyn Nic, protocol_type: u16, payload: &[u8]) -> std::io::Result<()> {
+fn dispatcher(
+    stack: &mut Stack,
+    dev: &mut dyn Nic,
+    protocol_type: u16,
+    payload: &[u8],
+) -> std::io::Result<()> {
     // どのdeviceから来たのかとprotocol typeごとに、呼び出すhandlerを振り分ける
     let mut found: Option<Handler> = None;
     for (t, h) in &stack.handlers {
@@ -184,9 +189,8 @@ trait Nic {
         payload: &[u8],
         dst_mac: [u8; 6],
     ) -> std::io::Result<Frame>;
-    fn mac(&self) -> Option<[u8;6]>;
+    fn mac(&self) -> Option<[u8; 6]>;
     fn needs_mac(&self) -> bool; // 宛先MACの解決（ARP）が要るデバイスか。Ethernet系のみ true。loopback等のNOARPは false
-    
 }
 
 struct TapDevice {
@@ -258,7 +262,7 @@ impl Nic for TapDevice {
         })
     }
 
-    fn mac(&self) -> Option<[u8;6]>{
+    fn mac(&self) -> Option<[u8; 6]> {
         Some(self.my_mac)
     }
 
@@ -304,7 +308,7 @@ impl Nic for LoopbackDevice {
             bytes: ip_bytes.to_vec(),
         })
     }
-    fn mac(&self) -> Option<[u8;6]>{
+    fn mac(&self) -> Option<[u8; 6]> {
         None
     }
 
@@ -583,7 +587,8 @@ fn send_echo_request(dev: &mut dyn Nic, payload: &[u8], dstip: [u8; 4]) -> std::
     let send_pkt = IpPacket {
         header: ipheader,
         payload: payload,
-    }.with_checksum();
+    }
+    .with_checksum();
 
     // Ethernet系デバイスならMAC解決が要るが、送信関数はデバイスに任せないのでここはダミー。
     //テスト用途（loopback / 自分宛て）なので簡略化
