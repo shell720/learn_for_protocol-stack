@@ -16,62 +16,13 @@ const ICMP_TYPE_ECHO_REPLY: u8 = 0;
 fn main() {
     //println!("Hello, protocol stack development!");
     //assert_eq!(40, std::mem::size_of::<Ifreq>());
+    let mut stack = Stack::new();
+    stack.register(ETHER_TYPE_ARP, arp_input);
+    stack.register(ETHER_TYPE_IPV4, ip_input);
+
     let mut tap0nic = TapDevice::open("tap0").expect("open_tap failed");
-
-    let mut frame: [u8; 1514] = [0; 1514];
     loop {
-        let n = tap0nic.rx(&mut frame).expect("tuntap read failed");
-        //_hexdump(&frame[..n]); //for debug
-        if n < 14 {
-            continue;
-        }
-        let ethertype = u16::from_be_bytes(frame[12..14].try_into().unwrap());
-        let _dstmac: [u8; 6] = frame[0..6].try_into().unwrap();
-        let srcmac: [u8; 6] = frame[6..12].try_into().unwrap();
-
-        match ethertype {
-            ETHER_TYPE_ARP => {
-                if let Some(request) = deserialize_arp(&frame[14..n]) {
-                    tap0nic.note_mac(request.spa, request.sha);
-
-                    if request.operation == 1 && request.tpa == MYIPV4 {
-                        let payload = serialize_arp_payload(&arp_reply(&request, tap0nic.my_mac));
-                        let out = tap0nic
-                            .build_l2(ETHER_TYPE_ARP, &payload, request.spa)
-                            .expect("build_l2 failed (arp cache miss?)");
-                        tap0nic.tx(&out).expect("write failed");
-                    }
-                }
-            }
-            ETHER_TYPE_IPV4 => {
-                if let Some(packet) = deserialize_ip(&frame[14..n]) {
-                    tap0nic.note_mac(packet.header.src, srcmac);
-
-                    if packet.header.dst == MYIPV4 && packet.header.protocol == IP_PROTOCOL_ICMP {
-                        if let Some(icmp) = deserialize_icmp(packet.payload) {
-                            if icmp.icmp_type == ICMP_TYPE_ECHO_REQUEST {
-                                //_hexdump(packet.payload); // for debug
-                                let reply = icmp_reply(&icmp).with_checksum();
-                                let icmp_bytes = serialize_icmp(&reply);
-
-                                let reply_pkt = IpPacket {
-                                    header: ip_header_for_reply(&packet),
-                                    payload: &icmp_bytes,
-                                }
-                                .with_checksum();
-
-                                let ip_bytes = serialize_ip(&reply_pkt.header, reply_pkt.payload);
-                                let out = tap0nic
-                                    .build_l2(ETHER_TYPE_IPV4, &ip_bytes, packet.header.src)
-                                    .expect("build_l2 failed (arp cache miss?)");
-                                tap0nic.tx(&out).expect("write failed");
-                            }
-                        }
-                    }
-                }
-            }
-            _ => continue,
-        }
+        tap0nic.poll(&mut stack).expect("poll failed");
     }
 }
 
@@ -98,6 +49,79 @@ impl Ifreq {
             flags: flags,
             _pad: [0; 22],
         }
+    }
+}
+
+fn arp_input(_stack: &mut Stack, dev: &mut TapDevice, payload: &[u8]) {
+    if let Some(request) = deserialize_arp(&payload) {
+        dev.note_mac(request.spa, request.sha);
+
+        if request.operation == 1 && request.tpa == MYIPV4 {
+            let payload = serialize_arp_payload(&arp_reply(&request, dev.my_mac));
+            let out = dev
+                .build_l2(ETHER_TYPE_ARP, &payload, request.spa)
+                .expect("build_l2 failed (arp cache miss?)");
+            dev.tx(&out).expect("write failed");
+        }
+    }
+}
+
+// protocoltypeにipが来たらどうするか
+fn ip_input(_stack: &mut Stack, dev: &mut TapDevice, payload: &[u8]) {
+    if let Some(packet) = deserialize_ip(payload) {
+        if packet.header.dst == MYIPV4 && packet.header.protocol == IP_PROTOCOL_ICMP {
+            if let Some(icmp) = deserialize_icmp(packet.payload) {
+                if icmp.icmp_type == ICMP_TYPE_ECHO_REQUEST {
+                    //_hexdump(packet.payload); // for debug
+                    let reply = icmp_reply(&icmp).with_checksum();
+                    let icmp_bytes = serialize_icmp(&reply);
+
+                    let reply_pkt = IpPacket {
+                        header: ip_header_for_reply(&packet),
+                        payload: &icmp_bytes,
+                    }
+                    .with_checksum();
+
+                    let ip_bytes = serialize_ip(&reply_pkt.header, reply_pkt.payload);
+                    let out = dev
+                        .build_l2(ETHER_TYPE_IPV4, &ip_bytes, packet.header.src)
+                        .expect("build_l2 failed (arp cache miss?)");
+                    dev.tx(&out).expect("write failed");
+                }
+            }
+        }
+    }
+}
+
+type Handler = fn(&mut Stack, &mut TapDevice, payload: &[u8]);
+
+struct Stack {
+    handlers: Vec<(u16, Handler)>, //条件とその時呼び出されるhandler
+}
+
+impl Stack {
+    fn new() -> Self {
+        Stack {
+            handlers: Vec::new(),
+        }
+    }
+    fn register(&mut self, condition: u16, handler: Handler) {
+        self.handlers.push((condition, handler));
+    }
+}
+
+fn dispatcher(stack: &mut Stack, dev: &mut TapDevice, protocol_type: u16, payload: &[u8]) {
+    // どのdeviceから来たのかとprotocol typeごとに、呼び出すhandlerを振り分ける
+    let mut found: Option<Handler> = None;
+    for (t, h) in &stack.handlers {
+        // ループの間は借用が続くが…
+        if *t == protocol_type {
+            found = Some(*h); // ← 値だけコピーして保持
+            break;
+        }
+    } // ← ループを抜けて借用終了
+    if let Some(h) = found {
+        h(stack, dev, payload); // ← もう stack の借用が無いので &mut を渡せる
     }
 }
 
@@ -157,8 +181,24 @@ impl TapDevice {
         self.arp_cache.push((ip, mac)); // 無ければ追加
     }
 
-    fn rx(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn _rx(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.tuntap_file.read(buf)
+    }
+
+    fn poll(&mut self, stack: &mut Stack) -> std::io::Result<()> {
+        let mut buf = [0u8; 1514];
+
+        let n = self.tuntap_file.read(&mut buf)?;
+
+        if n < 14 {
+            return Ok(()); // 短いフレームは読み飛ばすので、Errではない
+        }
+        let ethertype = u16::from_be_bytes(buf[12..14].try_into().unwrap());
+        let _dstmac: [u8; 6] = buf[0..6].try_into().unwrap();
+        let _srcmac: [u8; 6] = buf[6..12].try_into().unwrap();
+
+        dispatcher(stack, self, ethertype, &buf[14..n]);
+        Ok(())
     }
 }
 
