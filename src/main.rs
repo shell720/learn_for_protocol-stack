@@ -22,7 +22,7 @@ fn main() {
 
     let mut tap0nic = TapDevice::open("tap0").expect("open_tap failed");
     loop {
-        tap0nic.poll(&mut stack).expect("poll failed");
+        tap0nic.poll(&mut stack).expect("poll failed"); //今はブロッキング。
     }
 }
 
