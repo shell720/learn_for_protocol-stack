@@ -66,10 +66,11 @@ https://man7.org/linux/man-pages/man7/netdevice.7.html
 - あわせて、疑似割り込み（O_ASYNC + F_SETSIG によるシグナル駆動化）を導入する
 - IFが2つになるので、宛先IPから出力IFを選ぶ最小の経路選択も必要になる
 ### 実装物
-- arpキャッシュ。arpあるいはip packetの情報から、arpテーブルを持っておく。
+- arpキャッシュ。arp時にarpテーブルへ記録。
 - fn open_tapをtapDevice固有のimplに。
 - Nicとして、受け取ったbytesを送るtx関数と、L3(payload)のバイト列からframeを生成する関数をinterfaceとして定義
 - handler / handlerの管理者(Stack) / dispatcher(各Nicがpoll中に呼ぶ)
+- loopback用の実装を追加
 ### 知見
 - 各条件ごとの処理を関数（handler）として作る。実行タイミングがイベント駆動なので、イベントループ（ブロッキング read）がそれを待つ。条件と handler の紐付けは Manager に register で登録する。イベントが起きたら dispatch が Manager の表を引いて handler を呼ぶ。Rust では handler が必要とする状態（キャッシュ等）も Manager に持たせ、引数として渡す（C ならグローバル変数にする部分の代替）。
 - 受信時は、事前にどういうL3の種類のパケットが来るかわからん。だからdispatch（振り分け）する必要がある。送信時には、上位で何を送りたいか知っているのとは変わる。つまりいきなりL3のようなものが送られてくる可能性がある。
