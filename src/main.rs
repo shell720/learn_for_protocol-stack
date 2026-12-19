@@ -1,4 +1,5 @@
 use libc;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -20,9 +21,15 @@ fn main() {
     stack.register(ETHER_TYPE_ARP, arp_input);
     stack.register(ETHER_TYPE_IPV4, ip_input);
 
-    let mut tap0nic = TapDevice::open("tap0").expect("open_tap failed");
+    //let mut tap0nic = TapDevice::open("tap0").expect("open_tap failed");
+    let mut lo = LoopbackDevice::new();
+    send_echo_request(&mut lo, &icmp_request(), MYIPV4).expect("send_echo_request failed");
     loop {
-        tap0nic.poll(&mut stack).expect("poll failed"); //今はブロッキング。
+        // 失敗したパケット1個でスタックは死なない。記録して継続する（本物のスタックの挙動）
+        if let Err(e) = lo.poll(&mut stack) {
+            println!("poll error: {e}");
+        }
+        
     }
 }
 
@@ -52,25 +59,28 @@ impl Ifreq {
     }
 }
 
-fn arp_input(_stack: &mut Stack, dev: &mut TapDevice, payload: &[u8]) {
+fn arp_input(stack: &mut Stack, dev: &mut dyn Nic, payload: &[u8]) -> std::io::Result<()> {
     if let Some(request) = deserialize_arp(&payload) {
-        dev.note_mac(request.spa, request.sha);
+        stack.note_mac(request.spa, request.sha);
 
         if request.operation == 1 && request.tpa == MYIPV4 {
-            let payload = serialize_arp_payload(&arp_reply(&request, dev.my_mac));
-            let out = dev
-                .build_l2(ETHER_TYPE_ARP, &payload, request.spa)
-                .expect("build_l2 failed (arp cache miss?)");
-            dev.tx(&out).expect("write failed");
+            let Some(my_mac) = dev.mac() else { return Ok(()) }; // MACを持たないデバイスには応えられない（正常系の早期リターン）
+            let payload = serialize_arp_payload(&arp_reply(&request, my_mac));
+            let out = dev.build_l2(ETHER_TYPE_ARP, &payload, request.sha)?;
+            dev.tx(&out)?;
         }
     }
+    Ok(())
 }
 
 // protocoltypeにipが来たらどうするか
-fn ip_input(_stack: &mut Stack, dev: &mut TapDevice, payload: &[u8]) {
+fn ip_input(stack: &mut Stack, dev: &mut dyn Nic, payload: &[u8]) -> std::io::Result<()> {
     if let Some(packet) = deserialize_ip(payload) {
         if packet.header.dst == MYIPV4 && packet.header.protocol == IP_PROTOCOL_ICMP {
             if let Some(icmp) = deserialize_icmp(packet.payload) {
+                if icmp.icmp_type != ICMP_TYPE_ECHO_REQUEST {
+                    println!("icmp: type {} (not request) -> ignored", icmp.icmp_type); // for debug
+                }
                 if icmp.icmp_type == ICMP_TYPE_ECHO_REQUEST {
                     //_hexdump(packet.payload); // for debug
                     let reply = icmp_reply(&icmp).with_checksum();
@@ -83,34 +93,68 @@ fn ip_input(_stack: &mut Stack, dev: &mut TapDevice, payload: &[u8]) {
                     .with_checksum();
 
                     let ip_bytes = serialize_ip(&reply_pkt.header, reply_pkt.payload);
-                    let out = dev
-                        .build_l2(ETHER_TYPE_IPV4, &ip_bytes, packet.header.src)
-                        .expect("build_l2 failed (arp cache miss?)");
-                    dev.tx(&out).expect("write failed");
+                    // Ethernet系デバイスだけMAC解決が要る。NOARPデバイスは dst_mac を無視するのでダミーで良い
+                    let mac = if dev.needs_mac() {
+                        let Some(mac) = stack.find_mac(packet.header.src) else {
+                            println!("arp cache miss: packet dropped"); // 正常系のdrop。スタックは継続する
+                            return Ok(());
+                        };
+                        mac
+                    } else {
+                        [0; 6]
+                    };
+                    let out = dev.build_l2(ETHER_TYPE_IPV4, &ip_bytes, mac)?;
+                    dev.tx(&out)?;
+                    println!("icmp: echo request -> reply sent"); // for debug: 1周が観測できる
                 }
             }
         }
     }
+    Ok(())
 }
 
-type Handler = fn(&mut Stack, &mut TapDevice, payload: &[u8]);
+type Handler = fn(&mut Stack, &mut dyn Nic, payload: &[u8]) -> std::io::Result<()>;
 
 struct Stack {
     handlers: Vec<(u16, Handler)>, //条件とその時呼び出されるhandler
+    arp_cache: Vec<([u8; 4], [u8; 6])>,
 }
 
 impl Stack {
     fn new() -> Self {
         Stack {
             handlers: Vec::new(),
+            arp_cache: Vec::new(),
         }
     }
     fn register(&mut self, condition: u16, handler: Handler) {
         self.handlers.push((condition, handler));
     }
+
+    //arp cacheを使う処理はStack側へ移動させる
+    fn note_mac(&mut self, ip: [u8; 4], mac: [u8; 6]) {
+        for entry in &mut self.arp_cache {
+            if entry.0 == ip {
+                entry.1 = mac;
+                return;
+            }
+        }
+        self.arp_cache.push((ip, mac)); // 無ければ追加
+    }
+
+    fn find_mac(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
+        for (cached_ip, mac) in &self.arp_cache {
+            if *cached_ip == ip {
+                return Some(*mac);
+            }
+        }
+        None
+    }
+
+
 }
 
-fn dispatcher(stack: &mut Stack, dev: &mut TapDevice, protocol_type: u16, payload: &[u8]) {
+fn dispatcher(stack: &mut Stack, dev: &mut dyn Nic, protocol_type: u16, payload: &[u8]) -> std::io::Result<()> {
     // どのdeviceから来たのかとprotocol typeごとに、呼び出すhandlerを振り分ける
     let mut found: Option<Handler> = None;
     for (t, h) in &stack.handlers {
@@ -121,24 +165,33 @@ fn dispatcher(stack: &mut Stack, dev: &mut TapDevice, protocol_type: u16, payloa
         }
     } // ← ループを抜けて借用終了
     if let Some(h) = found {
-        h(stack, dev, payload); // ← もう stack の借用が無いので &mut を渡せる
+        h(stack, dev, payload)?; // ← もう stack の借用が無いので &mut を渡せる
     }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Frame {
+    metadata: u16,
+    bytes: Vec<u8>,
 }
 
 trait Nic {
-    fn tx(&mut self, frame_bytes: &[u8]) -> std::io::Result<()>;
+    fn tx(&mut self, pkt: &Frame) -> std::io::Result<()>;
     fn build_l2(
         &self,
         protocol_type: u16,
-        ip_bytes: &[u8],
-        next_hop_ip: [u8; 4],
-    ) -> std::io::Result<Vec<u8>>;
+        payload: &[u8],
+        dst_mac: [u8; 6],
+    ) -> std::io::Result<Frame>;
+    fn mac(&self) -> Option<[u8;6]>;
+    fn needs_mac(&self) -> bool; // 宛先MACの解決（ARP）が要るデバイスか。Ethernet系のみ true。loopback等のNOARPは false
+    
 }
 
 struct TapDevice {
     tuntap_file: File, //fd自体よりも、std::fs::File型で持っておく
     my_mac: [u8; 6],
-    arp_cache: Vec<([u8; 4], [u8; 6])>,
 }
 
 impl TapDevice {
@@ -158,27 +211,7 @@ impl TapDevice {
         Ok(TapDevice {
             tuntap_file: file,
             my_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
-            arp_cache: Vec::new(),
         })
-    }
-
-    fn find_mac(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
-        for (cached_ip, mac) in &self.arp_cache {
-            if *cached_ip == ip {
-                return Some(*mac);
-            }
-        }
-        None
-    }
-
-    fn note_mac(&mut self, ip: [u8; 4], mac: [u8; 6]) {
-        for entry in &mut self.arp_cache {
-            if entry.0 == ip {
-                entry.1 = mac;
-                return;
-            }
-        }
-        self.arp_cache.push((ip, mac)); // 無ければ追加
     }
 
     fn _rx(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -197,33 +230,86 @@ impl TapDevice {
         let _dstmac: [u8; 6] = buf[0..6].try_into().unwrap();
         let _srcmac: [u8; 6] = buf[6..12].try_into().unwrap();
 
-        dispatcher(stack, self, ethertype, &buf[14..n]);
+        dispatcher(stack, self, ethertype, &buf[14..n])?;
         Ok(())
     }
 }
 
 impl Nic for TapDevice {
-    fn tx(&mut self, frame_bytes: &[u8]) -> std::io::Result<()> {
-        self.tuntap_file.write_all(frame_bytes)
+    fn tx(&mut self, pkt: &Frame) -> std::io::Result<()> {
+        self.tuntap_file.write_all(&pkt.bytes)
     }
 
     fn build_l2(
         &self,
         protocol_type: u16,
         payload: &[u8],
-        next_hop_ip: [u8; 4],
-    ) -> std::io::Result<Vec<u8>> {
+        dst_mac: [u8; 6],
+    ) -> std::io::Result<Frame> {
         let mut ret = Vec::with_capacity(14 + payload.len());
-
-        let dst_mac = self
-            .find_mac(next_hop_ip)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "arp cache miss"))?; //見つかんなければ、Errする
 
         ret.extend_from_slice(&dst_mac);
         ret.extend_from_slice(&self.my_mac);
         ret.extend_from_slice(&protocol_type.to_be_bytes());
         ret.extend_from_slice(payload);
-        Ok(ret)
+        Ok(Frame {
+            metadata: protocol_type,
+            bytes: ret,
+        })
+    }
+
+    fn mac(&self) -> Option<[u8;6]>{
+        Some(self.my_mac)
+    }
+
+    fn needs_mac(&self) -> bool {
+        true // Ethernet: 宛先MACをARPで解決する必要がある
+    }
+}
+
+struct LoopbackDevice {
+    queue: VecDeque<Frame>,
+}
+
+impl LoopbackDevice {
+    fn new() -> Self {
+        LoopbackDevice {
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn poll(&mut self, stack: &mut Stack) -> std::io::Result<()> {
+        if let Some(packet) = self.queue.pop_front() {
+            dispatcher(stack, self, packet.metadata, &packet.bytes)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl Nic for LoopbackDevice {
+    fn tx(&mut self, pkt: &Frame) -> std::io::Result<()> {
+        // キューに積む。永遠に失敗しない（宛先は常に自分）
+        self.queue.push_back(pkt.clone());
+        Ok(())
+    }
+    fn build_l2(
+        &self,
+        protocol_type: u16,
+        ip_bytes: &[u8],
+        _dst_mac: [u8; 6],
+    ) -> std::io::Result<Frame> {
+        Ok(Frame {
+            metadata: protocol_type,
+            bytes: ip_bytes.to_vec(),
+        })
+    }
+    fn mac(&self) -> Option<[u8;6]>{
+        None
+    }
+
+    fn needs_mac(&self) -> bool {
+        false // NOARP: 宛先は常に自分なので解決という概念自体が無い
     }
 }
 
@@ -290,10 +376,10 @@ fn serialize_arp_payload(frame: &ArpMessage) -> [u8; 28] {
     res
 }
 
-fn arp_reply(request: &ArpMessage, mysrc: [u8; 6]) -> ArpMessage {
+fn arp_reply(request: &ArpMessage, my_mac: [u8; 6]) -> ArpMessage {
     ArpMessage {
         operation: 0x2,
-        sha: mysrc,
+        sha: my_mac,
         spa: MYIPV4,
         tha: request.sha,
         tpa: request.spa,
@@ -469,4 +555,43 @@ fn checksum(buf: &[u8]) -> u16 {
     }
 
     !(sum as u16)
+}
+
+fn icmp_request() -> Vec<u8> {
+    let req = IcmpMessage {
+        icmp_type: ICMP_TYPE_ECHO_REQUEST,
+        code: 0,
+        checksum: 0,
+        id: 0,            // 適当
+        seq: 0,           // 適当
+        data: &[0u8; 30], // 適当
+    };
+    let payload = req.with_checksum();
+
+    serialize_icmp(&payload)
+}
+
+fn send_echo_request(dev: &mut dyn Nic, payload: &[u8], dstip: [u8; 4]) -> std::io::Result<()> {
+    let ipheader = IpHeader {
+        ttl: 64, // いったん固定値
+        protocol: IP_PROTOCOL_ICMP,
+        checksum: 0,
+        src: MYIPV4,
+        dst: dstip,
+    };
+
+    let send_pkt = IpPacket {
+        header: ipheader,
+        payload: payload,
+    }.with_checksum();
+
+    // Ethernet系デバイスならMAC解決が要るが、送信関数はデバイスに任せないのでここはダミー。
+    //テスト用途（loopback / 自分宛て）なので簡略化
+    let frame = dev.build_l2(
+        ETHER_TYPE_IPV4,
+        &serialize_ip(&send_pkt.header, send_pkt.payload),
+        [0, 0, 0, 0, 0, 0],
+    )?;
+    dev.tx(&frame)?;
+    Ok(())
 }
