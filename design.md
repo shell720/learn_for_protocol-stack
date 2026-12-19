@@ -46,6 +46,10 @@ https://man7.org/linux/man-pages/man7/netdevice.7.html
 ### 目標
 ホストから ping <仮想IP> を打つと、応答（Reply）が返ってくる
 ### 実装物
+- IPのdeserialize/serialize/返答用のヘッダー組み立て
+- ICMPのdeserialize/serialize/返答用のヘッダー組み立て
+- checksumを導き出す関数
+###　知見
 - ipかARPの判定が出来るように、まずEtherTypeを確認しmatchする
 - EtherType以降をserializeするようにする。
 - ethernet側でパディングしていて、ip側で確認できるtotal lengthからの想定よりも、Frameは大きくなっている可能性がある
@@ -53,12 +57,19 @@ https://man7.org/linux/man-pages/man7/netdevice.7.html
 
 ## step5
 ### 目標
+送受信をトレイト（open/close/transmit/isr）に切り出すことで、スタック内ループバックのデバイスを足した際に、L3のコードは弄らないで済むこと。
+あくまでtap前提で、EtherFrameが来る前提で、その後pingの処理をするコードになっているので、L2の処理はデバイスに紐づくものとなる実装とする。
+
 「デバイスドライバ = net_device相当の構造体 + transmit関数を持つもの」という理解を、実装で証明する。
-検証: 送受信をトレイト（open/close/transmit/isr）に切り出した上で、TAPとスタック内ループバックの2つのデバイスで、同じ上位レイヤ（IP/ICMP）のコードが動くこと。
 - ループバックデバイスとは「自作スタックの中に作る架空のデバイス」（transmitが自分の受信処理を直接呼ぶ＝送ったものが自分に届く）。カーネルのloとは無関係で、fdもTUNSETIFFも使わない
 - loopbackで動けば「Ethernetの都合（MACやARP）が上位レイヤに漏れていない」ことの証明になる
 - あわせて、疑似割り込み（O_ASYNC + F_SETSIG によるシグナル駆動化）を導入する
 - IFが2つになるので、宛先IPから出力IFを選ぶ最小の経路選択も必要になる
+### 実装物
+- arpキャッシュ。arpあるいはip packetの情報から、arpテーブルを持っておく。
+- fn open_tapをtapDevice固有のimplに。
+- Nicとして、受け取ったbytesを送るtx関数と、L3(payload)のバイト列からframeを生成する関数をinterfaceとして定義
+
 
 ## step6
 ### 目標

@@ -7,20 +7,20 @@ use std::os::fd::AsRawFd;
 
 const TUNTAP_FILENAME: &str = "/dev/net/tun";
 const MYIPV4: [u8; 4] = [192, 0, 2, 2];
-const MYMAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 const ETHER_TYPE_ARP: u16 = 0x0806;
-const ETHER_TYPE_IP: u16 = 0x0800;
+const ETHER_TYPE_IPV4: u16 = 0x0800;
 const IP_PROTOCOL_ICMP: u8 = 1;
 const ICMP_TYPE_ECHO_REQUEST: u8 = 8;
 const ICMP_TYPE_ECHO_REPLY: u8 = 0;
 
 fn main() {
-    println!("Hello, protocol stack development!");
-    let mut tuntap_file = open_tap("tap0").expect("open_tap failed");
+    //println!("Hello, protocol stack development!");
+    //assert_eq!(40, std::mem::size_of::<Ifreq>());
+    let mut tap0nic = TapDevice::open("tap0").expect("open_tap failed");
 
-    let mut frame: [u8; 1514] = [0; 1514]; // MTU1500+ Ethernetヘッダの14Byte
+    let mut frame: [u8; 1514] = [0; 1514];
     loop {
-        let n = tuntap_file.read(&mut frame).expect("tuntap read failed");
+        let n = tap0nic.rx(&mut frame).expect("tuntap read failed");
         //_hexdump(&frame[..n]); //for debug
         if n < 14 {
             continue;
@@ -28,18 +28,25 @@ fn main() {
         let ethertype = u16::from_be_bytes(frame[12..14].try_into().unwrap());
         let _dstmac: [u8; 6] = frame[0..6].try_into().unwrap();
         let srcmac: [u8; 6] = frame[6..12].try_into().unwrap();
+
         match ethertype {
             ETHER_TYPE_ARP => {
                 if let Some(request) = deserialize_arp(&frame[14..n]) {
+                    tap0nic.note_mac(request.spa, request.sha);
+
                     if request.operation == 1 && request.tpa == MYIPV4 {
-                        let reply = build_arpreply(&request, MYMAC);
-                        let bytes = serialize_arp(&reply);
-                        tuntap_file.write_all(&bytes).expect("write failed");
+                        let payload = serialize_arp_payload(&arp_reply(&request, tap0nic.my_mac));
+                        let out = tap0nic
+                            .build_l2(ETHER_TYPE_ARP, &payload, request.spa)
+                            .expect("build_l2 failed (arp cache miss?)");
+                        tap0nic.tx(&out).expect("write failed");
                     }
                 }
             }
-            ETHER_TYPE_IP => {
+            ETHER_TYPE_IPV4 => {
                 if let Some(packet) = deserialize_ip(&frame[14..n]) {
+                    tap0nic.note_mac(packet.header.src, srcmac);
+
                     if packet.header.dst == MYIPV4 && packet.header.protocol == IP_PROTOCOL_ICMP {
                         if let Some(icmp) = deserialize_icmp(packet.payload) {
                             if icmp.icmp_type == ICMP_TYPE_ECHO_REQUEST {
@@ -52,14 +59,12 @@ fn main() {
                                     payload: &icmp_bytes,
                                 }
                                 .with_checksum();
-                                let ip_bytes = serialize_ip(&reply_pkt.header, reply_pkt.payload);
 
-                                let mut out = Vec::with_capacity(14 + ip_bytes.len());
-                                out.extend_from_slice(&srcmac);
-                                out.extend_from_slice(&MYMAC);
-                                out.extend_from_slice(&ETHER_TYPE_IP.to_be_bytes());
-                                out.extend_from_slice(&ip_bytes);
-                                tuntap_file.write_all(&out).expect("write failed");
+                                let ip_bytes = serialize_ip(&reply_pkt.header, reply_pkt.payload);
+                                let out = tap0nic
+                                    .build_l2(ETHER_TYPE_IPV4, &ip_bytes, packet.header.src)
+                                    .expect("build_l2 failed (arp cache miss?)");
+                                tap0nic.tx(&out).expect("write failed");
                             }
                         }
                     }
@@ -96,22 +101,90 @@ impl Ifreq {
     }
 }
 
-fn open_tap(name: &str) -> std::io::Result<File> {
-    //tapデバイスを触る準備をする関数
-    let tuntap_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(TUNTAP_FILENAME)?; //?で伝播
-    assert_eq!(40, std::mem::size_of::<Ifreq>());
+trait Nic {
+    fn tx(&mut self, frame_bytes: &[u8]) -> std::io::Result<()>;
+    fn build_l2(
+        &self,
+        protocol_type: u16,
+        ip_bytes: &[u8],
+        next_hop_ip: [u8; 4],
+    ) -> std::io::Result<Vec<u8>>;
+}
 
-    let mut ifreq = Ifreq::new(name, (libc::IFF_TAP | libc::IFF_NO_PI) as u16);
+struct TapDevice {
+    tuntap_file: File, //fd自体よりも、std::fs::File型で持っておく
+    my_mac: [u8; 6],
+    arp_cache: Vec<([u8; 4], [u8; 6])>,
+}
 
-    let ret = unsafe { libc::ioctl(tuntap_file.as_raw_fd(), libc::TUNSETIFF, &mut ifreq) };
-    if ret < 0 {
-        return Err(std::io::Error::last_os_error()); //panicから変更
+impl TapDevice {
+    fn open(name: &str) -> std::io::Result<TapDevice> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(TUNTAP_FILENAME)?;
+
+        let mut ifreq = Ifreq::new(name, (libc::IFF_TAP | libc::IFF_NO_PI) as u16);
+
+        let ret = unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut ifreq) };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error()); //panicから変更
+        }
+
+        Ok(TapDevice {
+            tuntap_file: file,
+            my_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            arp_cache: Vec::new(),
+        })
     }
 
-    Ok(tuntap_file)
+    fn find_mac(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
+        for (cached_ip, mac) in &self.arp_cache {
+            if *cached_ip == ip {
+                return Some(*mac);
+            }
+        }
+        None
+    }
+
+    fn note_mac(&mut self, ip: [u8; 4], mac: [u8; 6]) {
+        for entry in &mut self.arp_cache {
+            if entry.0 == ip {
+                entry.1 = mac;
+                return;
+            }
+        }
+        self.arp_cache.push((ip, mac)); // 無ければ追加
+    }
+
+    fn rx(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.tuntap_file.read(buf)
+    }
+}
+
+impl Nic for TapDevice {
+    fn tx(&mut self, frame_bytes: &[u8]) -> std::io::Result<()> {
+        self.tuntap_file.write_all(frame_bytes)
+    }
+
+    fn build_l2(
+        &self,
+        protocol_type: u16,
+        payload: &[u8],
+        next_hop_ip: [u8; 4],
+    ) -> std::io::Result<Vec<u8>> {
+        let mut ret = Vec::with_capacity(14 + payload.len());
+
+        let dst_mac = self
+            .find_mac(next_hop_ip)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "arp cache miss"))?; //見つかんなければ、Errする
+
+        ret.extend_from_slice(&dst_mac);
+        ret.extend_from_slice(&self.my_mac);
+        ret.extend_from_slice(&protocol_type.to_be_bytes());
+        ret.extend_from_slice(payload);
+        Ok(ret)
+    }
 }
 
 fn _hexdump(buf: &[u8]) {
@@ -121,7 +194,7 @@ fn _hexdump(buf: &[u8]) {
     println!();
 }
 
-struct ArpFrame {
+struct ArpMessage {
     operation: u16,
     sha: [u8; 6],
     spa: [u8; 4],
@@ -129,7 +202,7 @@ struct ArpFrame {
     tpa: [u8; 4],
 }
 
-fn deserialize_arp(buf: &[u8]) -> Option<ArpFrame> {
+fn deserialize_arp(buf: &[u8]) -> Option<ArpMessage> {
     //ipv4前提だったり、hwType確認してなかったりの手抜き部分あり
     //let dstMAC = buf[0..6];
     //let srcMAC = buf[6..12];
@@ -153,7 +226,7 @@ fn deserialize_arp(buf: &[u8]) -> Option<ArpFrame> {
     let dstmac = buf[18..24].try_into().unwrap();
     let dstip = buf[24..28].try_into().unwrap();
 
-    Some(ArpFrame {
+    Some(ArpMessage {
         operation: operationcode,
         sha: srcmac,
         spa: srcip,
@@ -162,28 +235,25 @@ fn deserialize_arp(buf: &[u8]) -> Option<ArpFrame> {
     })
 }
 
-fn serialize_arp(frame: &ArpFrame) -> [u8; 42] {
-    let mut res = [0u8; 42];
-    res[0..6].copy_from_slice(&frame.tha);
-    res[6..12].copy_from_slice(&frame.sha);
-    res[12..14].copy_from_slice(&ETHER_TYPE_ARP.to_be_bytes());
-    res[14..16].copy_from_slice(&0x0001u16.to_be_bytes());
-    res[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
-    res[18] = 6;
-    res[19] = 4;
-    res[20..22].copy_from_slice(&frame.operation.to_be_bytes());
-    res[22..28].copy_from_slice(&frame.sha);
-    res[28..32].copy_from_slice(&frame.spa);
-    res[32..38].copy_from_slice(&frame.tha);
-    res[38..42].copy_from_slice(&frame.tpa);
+fn serialize_arp_payload(frame: &ArpMessage) -> [u8; 28] {
+    let mut res = [0u8; 28];
+    res[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+    res[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+    res[4] = 6;
+    res[5] = 4;
+    res[6..8].copy_from_slice(&frame.operation.to_be_bytes());
+    res[8..14].copy_from_slice(&frame.sha);
+    res[14..18].copy_from_slice(&frame.spa);
+    res[18..24].copy_from_slice(&frame.tha);
+    res[24..28].copy_from_slice(&frame.tpa);
 
     res
 }
 
-fn build_arpreply(request: &ArpFrame, eth_src: [u8; 6]) -> ArpFrame {
-    ArpFrame {
+fn arp_reply(request: &ArpMessage, mysrc: [u8; 6]) -> ArpMessage {
+    ArpMessage {
         operation: 0x2,
-        sha: eth_src,
+        sha: mysrc,
         spa: MYIPV4,
         tha: request.sha,
         tpa: request.spa,
@@ -204,7 +274,7 @@ struct IpPacket<'a> {
 }
 
 impl<'a> IpPacket<'a> {
-    //checksumのものが計算したくて呼び出す前提
+    //checksumが計算したくて呼び出す前提
     fn with_checksum(mut self) -> Self {
         let bytes = serialize_ip(&self.header, self.payload);
         self.header.checksum = checksum(&bytes[..20]);
@@ -289,7 +359,7 @@ struct IcmpMessage<'a> {
     data: &'a [u8],
 }
 impl<'a> IcmpMessage<'a> {
-    //checksumのものが計算したくて呼び出す前提
+    //checksumが計算したくて呼び出す前提
     fn with_checksum(mut self) -> Self {
         self.checksum = checksum(&serialize_icmp(&self));
         self
