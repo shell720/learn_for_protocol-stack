@@ -7,7 +7,6 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 
 const TUNTAP_FILENAME: &str = "/dev/net/tun";
-const MYIPV4: [u8; 4] = [192, 0, 2, 2];
 const ETHER_TYPE_ARP: u16 = 0x0806;
 const ETHER_TYPE_IPV4: u16 = 0x0800;
 const IP_PROTOCOL_ICMP: u8 = 1;
@@ -22,8 +21,13 @@ fn main() {
     stack.register(ETHER_TYPE_IPV4, ip_input);
 
     //let mut tap0nic = TapDevice::open("tap0").expect("open_tap failed");
+    //stack.add_iface(0, [192, 0, 2, 2], [255, 255, 255, 0]); // devices[0] = tap0 のアドレス
+    //stack.add_route([192, 0, 2, 0], [255, 255, 255, 0], None, 0); // 直結網
     let mut lo = LoopbackDevice::new();
-    send_echo_request(&mut lo, &icmp_request(), MYIPV4).expect("send_echo_request failed");
+    stack.add_iface(0, [127, 0, 0, 1], [255, 0, 0, 0]); // devices[0] = lo のアドレス
+    stack.add_route([127, 0, 0, 0], [255, 0, 0, 0], None, 0); // 直結網（5d-3の送信で使う）
+    send_echo_request(&mut lo, &icmp_request(), [127, 0, 0, 1], [127, 0, 0, 1])
+        .expect("send_echo_request failed");
     loop {
         // 失敗したパケット1個でスタックは死なない。記録して継続する（本物のスタックの挙動）
         if let Err(e) = lo.poll(&mut stack) {
@@ -63,11 +67,12 @@ fn arp_input(stack: &mut Stack, dev: &mut dyn Nic, payload: &[u8]) -> std::io::R
     if let Some(request) = deserialize_arp(&payload) {
         stack.note_mac(request.spa, request.sha);
 
-        if request.operation == 1 && request.tpa == MYIPV4 {
+        if request.operation == 1 && stack.has_addr(request.tpa) {
             let Some(my_mac) = dev.mac() else {
                 return Ok(());
             }; // MACを持たないデバイスには応えられない（正常系の早期リターン）
-            let payload = serialize_arp_payload(&arp_reply(&request, my_mac));
+            // 名乗るアドレス = 尋ねられたアドレス（tpa が自分の物であることは上で確認済み）
+            let payload = serialize_arp_payload(&arp_reply(&request, my_mac, request.tpa));
             let out = dev.build_l2(ETHER_TYPE_ARP, &payload, request.sha)?;
             dev.tx(&out)?;
         }
@@ -78,7 +83,7 @@ fn arp_input(stack: &mut Stack, dev: &mut dyn Nic, payload: &[u8]) -> std::io::R
 // protocoltypeにipが来たらどう処理するか
 fn ip_input(stack: &mut Stack, dev: &mut dyn Nic, payload: &[u8]) -> std::io::Result<()> {
     if let Some(packet) = deserialize_ip(payload) {
-        if packet.header.dst == MYIPV4 && packet.header.protocol == IP_PROTOCOL_ICMP {
+        if stack.has_addr(packet.header.dst) && packet.header.protocol == IP_PROTOCOL_ICMP {
             if let Some(icmp) = deserialize_icmp(packet.payload) {
                 if icmp.icmp_type != ICMP_TYPE_ECHO_REQUEST {
                     println!("icmp: type {} (not request) -> ignored", icmp.icmp_type); // for debug
@@ -120,6 +125,8 @@ type Handler = fn(&mut Stack, &mut dyn Nic, payload: &[u8]) -> std::io::Result<(
 struct Stack {
     handlers: Vec<(u16, Handler)>, //条件とその時呼び出されるhandler
     arp_cache: Vec<([u8; 4], [u8; 6])>,
+    ifaces: Vec<(usize, [u8; 4], [u8; 4])>,
+    routes: Vec<([u8; 4], [u8; 4], Option<[u8;4]>, usize)>,
 }
 
 impl Stack {
@@ -127,6 +134,8 @@ impl Stack {
         Stack {
             handlers: Vec::new(),
             arp_cache: Vec::new(),
+            ifaces: Vec::new(),
+            routes: Vec::new(),
         }
     }
     fn register(&mut self, condition: u16, handler: Handler) {
@@ -152,6 +161,48 @@ impl Stack {
         }
         None
     }
+
+    fn add_iface(&mut self, dev_idx: usize, addr: [u8; 4], netmask: [u8; 4]) {
+        // (dev_idx, addr, netmask)
+        self.ifaces.push((dev_idx, addr, netmask));
+    }
+
+    fn add_route(
+        &mut self,
+        network: [u8; 4],
+        netmask: [u8; 4],
+        next_hop: Option<[u8; 4]>,
+        dev_idx: usize,
+    ) {
+        // (network, netmask, next_hop, dev_idx)
+        self.routes.push((network, netmask, next_hop, dev_idx));
+    }
+
+    /// 「このアドレスを自分は持っているか？」= 自分宛て判定
+    fn has_addr(&self, addr: [u8; 4]) -> bool {
+        self.ifaces.iter().any(|(_, a, _)| *a == addr)
+    }
+
+    /// 宛先から経路を引く。戻り値: (ネクストホップIP, 出力dev_idx)
+    /// next_hop が None の経路は直結 = ネクストホップは宛先自身
+    fn route_lookup(&self, dst: [u8; 4]) -> Option<([u8; 4], usize)> {
+        for (network, netmask, next_hop, dev_idx) in &self.routes {
+            if mask_addr(dst, *netmask) == *network {
+                return Some((next_hop.unwrap_or(dst), *dev_idx));
+            }
+        }
+        None
+    }
+}
+
+/// アドレスにネットマスクを適用（ビットごとのAND。 [u8;4] には & 演算子が無いので手で書く）
+fn mask_addr(addr: [u8; 4], netmask: [u8; 4]) -> [u8; 4] {
+    [
+        addr[0] & netmask[0],
+        addr[1] & netmask[1],
+        addr[2] & netmask[2],
+        addr[3] & netmask[3],
+    ]
 }
 
 fn dispatcher(
@@ -380,11 +431,11 @@ fn serialize_arp_payload(frame: &ArpMessage) -> [u8; 28] {
     res
 }
 
-fn arp_reply(request: &ArpMessage, my_mac: [u8; 6]) -> ArpMessage {
+fn arp_reply(request: &ArpMessage, my_mac: [u8; 6], my_addr: [u8; 4]) -> ArpMessage {
     ArpMessage {
         operation: 0x2,
         sha: my_mac,
-        spa: MYIPV4,
+        spa: my_addr,
         tha: request.sha,
         tpa: request.spa,
     }
@@ -575,12 +626,17 @@ fn icmp_request() -> Vec<u8> {
     serialize_icmp(&payload)
 }
 
-fn send_echo_request(dev: &mut dyn Nic, payload: &[u8], dstip: [u8; 4]) -> std::io::Result<()> {
+fn send_echo_request(
+    dev: &mut dyn Nic,
+    payload: &[u8],
+    srcip: [u8; 4],
+    dstip: [u8; 4],
+) -> std::io::Result<()> {
     let ipheader = IpHeader {
         ttl: 64, // いったん固定値
         protocol: IP_PROTOCOL_ICMP,
         checksum: 0,
-        src: MYIPV4,
+        src: srcip,
         dst: dstip,
     };
 
