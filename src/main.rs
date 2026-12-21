@@ -30,7 +30,7 @@ fn main() {
     devices.push(Box::new(LoopbackDevice::new()));
     stack.add_iface(1, [127, 0, 0, 1], [255, 0, 0, 0]); // devices[1] = lo のアドレス
     stack.add_route([127, 0, 0, 0], [255, 0, 0, 0], None, 1); // 直結網
-    
+
     send_echo_request(&stack, &mut devices, [127, 0, 0, 1]).expect("send_echo_request failed");
     loop {
         for i in 0..devices.len() {
@@ -286,6 +286,11 @@ impl TapDevice {
 
         let mut ifreq = Ifreq::new(name, (libc::IFF_TAP | libc::IFF_NO_PI) as u16);
 
+        let ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
         let ret = unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut ifreq) };
         if ret < 0 {
             return Err(std::io::Error::last_os_error()); //panicから変更
@@ -336,7 +341,11 @@ impl Nic for TapDevice {
     fn poll(&mut self) -> std::io::Result<Option<Frame>> {
         let mut buf = [0u8; 1514];
 
-        let n = self.tuntap_file.read(&mut buf)?;
+        let n = match self.tuntap_file.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(e) => return Err(e),
+        };
 
         if n < 14 {
             return Ok(None); // 短いフレームは読み飛ばす
@@ -653,7 +662,7 @@ fn send_echo_request(
     ip_output(stack, devices, IP_PROTOCOL_ICMP, &icmp_bytes, dst)
 }
 
-/// L3送信の共通口: 
+/// L3送信の共通口:
 /// 経路選択 → src選択 → IPヘッダ構築 → MAC解決 → L2で包んで送信
 /// どのdevから出るかは dst だけ分かれば決まる。
 fn ip_output(
