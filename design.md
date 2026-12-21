@@ -71,7 +71,7 @@ https://man7.org/linux/man-pages/man7/netdevice.7.html
 - Nicとして、受け取ったbytesを送るtx関数と、L3(payload)のバイト列からframeを生成する関数をinterfaceとして定義
 - handler / handlerの管理者(Stack) / dispatcher(各Nicがpoll中に呼ぶ)
 - loopback用の実装を追加
-- deviceのリスト化と、ip_output関数の作成
+- deviceのリスト化と、ip_output関数を作成し、送りたいアドレスから送信元のNICを選べるように
 ### 知見
 - 各条件ごとの処理を関数（handler）として作る。実行タイミングがイベント駆動なので、イベントループ（ブロッキング read）がそれを待つ。条件と handler の紐付けは Manager に register で登録する。イベントが起きたら dispatch が Manager の表を引いて handler を呼ぶ。Rust では handler が必要とする状態（キャッシュ等）も Manager に持たせ、引数として渡す（C ならグローバル変数にする部分の代替）。
 - 受信時は、事前にどういうL3の種類のパケットが来るかわからん。だからdispatch（振り分け）する必要がある。送信時には、上位で何を送りたいか知っているのとは変わる。つまりいきなりL3のようなものが送られてくる可能性がある。
