@@ -36,16 +36,18 @@ fn main() {
             match devices[i].try_recv() {
                 Ok(Some(frame)) => {
                     did_something = true;
-                    // 失敗したパケット1個でスタックは死なない。記録して継続する（本物のスタックの挙動）
-                    if let Err(e) =
-                        dispatcher(&mut stack, &mut devices, i, frame.metadata, &frame.bytes)
-                    {
-                        println!("dispatch error: {e}");
-                    }
+                    stack.rx_queue.push_back((i, frame));
                 }
                 Ok(None) => {}
                 Err(e) => println!("poll error: {e}"),
             };
+        }
+
+        while let Some((dev_idx, frame)) = stack.rx_queue.pop_front() {
+            // 失敗したパケット1個でスタックは死なない。記録して継続する（本物のスタックの挙動）
+            if let Err(e) = dispatcher(&mut stack, &mut devices, dev_idx, frame.metadata, &frame.bytes) {
+                println!("dispatch error: {e}");
+            }
         }
 
         if !did_something {
