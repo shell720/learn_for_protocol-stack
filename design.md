@@ -7,7 +7,6 @@
 - IF用の構造体(ifreq)を定義する
 - fdと作ったTAP0を紐付ける
 （これがユーザーランドでの、TAPデバイスのデバドラもどきの初期化フェーズ）
-
 ### 知見
 - TAPは/dev/net/tunを通じてユーザプロセスとの間でパケットの送受信処理を行う(物理NIC用のドライバは物理NICとの間でパケットの送受信処理を行う)　。VPNとかVMとかに使われる。
 https://docs.kernel.org/networking/tuntap.html
