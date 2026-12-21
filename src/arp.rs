@@ -1,4 +1,3 @@
-
 use crate::device::{ETHER_TYPE_ARP, Nic};
 use crate::stack::Stack;
 
