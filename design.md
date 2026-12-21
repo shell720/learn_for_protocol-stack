@@ -8,8 +8,6 @@
 - fdと作ったTAP0を紐付ける
 （これがユーザーランドでの、TAPデバイスのデバドラもどきの初期化フェーズ）
 
-/dev/net/tun を open した fd には、open 時点で tun ドライバの関数テーブルが紐づいている。この fd に TUNSETIFF を送ると、tun ドライバの ioctl ハンドラ（tun_chr_ioctl）がそれを解釈し、ifreq の内容（名前 + IFF_TAP）に基づいて、この fd と tap0 を紐付ける。
-
 ### 知見
 - TAPは/dev/net/tunを通じてユーザプロセスとの間でパケットの送受信処理を行う(物理NIC用のドライバは物理NICとの間でパケットの送受信処理を行う)　。VPNとかVMとかに使われる。
 https://docs.kernel.org/networking/tuntap.html
@@ -17,6 +15,7 @@ https://docs.kernel.org/networking/tuntap.html
 - #[repr(C)]は、構造体について、Cと同じようにする。フィールドの並びを勝手に並び替えないようにする
 - ifreqは、インターフェース設定のリクエストをカーネルに送るための構造体。ただしリクエストコードを解釈できるかは、fdの持ち主であるドライバ次第。fd→ドライバの紐づけはopen時に決まる
 https://man7.org/linux/man-pages/man7/netdevice.7.html
+    - /dev/net/tun を open した fd には、open 時点で tun ドライバの関数テーブルが紐づいている。この fd に TUNSETIFF を送ると、tun ドライバの ioctl ハンドラ（tun_chr_ioctl）がそれを解釈し、ifreq の内容（名前 + IFF_TAP）に基づいて、この fd と tap0 を紐付ける。
 - IFF_NO_PI(no packet info) を付けると、read/write のデータ先頭に 4 バイトの管理ヘッダ（tun_pi）が付かなくなる。TAP では tun_pi の中身が Ethernet ヘッダと重複するため、付けて素のフレームを扱うのが定番。
 - `cat /sys/class/net/tap0/tun_flags` で、このIFがTUNなのかTAPなのかとか分かる。IFF_TAPとかのflagのhexdump形式
 
