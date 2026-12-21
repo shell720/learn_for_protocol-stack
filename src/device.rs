@@ -41,7 +41,7 @@ pub struct Frame {
     pub bytes: Vec<u8>,
 }
 
-pub trait Nic {
+pub trait Nic: Send {
     fn tx(&mut self, pkt: &Frame) -> std::io::Result<()>;
     fn build_l2(
         &self,

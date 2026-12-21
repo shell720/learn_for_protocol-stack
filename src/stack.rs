@@ -1,4 +1,5 @@
-use crate::device::Nic;
+use crate::device::{Frame, Nic};
+use std::collections::VecDeque;
 
 type Handler = fn(&mut Stack, &mut [Box<dyn Nic>], usize, payload: &[u8]) -> std::io::Result<()>;
 
@@ -7,6 +8,7 @@ pub struct Stack {
     arp_cache: Vec<([u8; 4], [u8; 6])>,
     ifaces: Vec<(usize, [u8; 4], [u8; 4])>,
     routes: Vec<([u8; 4], [u8; 4], Option<[u8; 4]>, usize)>,
+    pub rx_queue: VecDeque<(usize, Frame)>,
 }
 
 impl Stack {
@@ -16,6 +18,7 @@ impl Stack {
             arp_cache: Vec::new(),
             ifaces: Vec::new(),
             routes: Vec::new(),
+            rx_queue: VecDeque::new(),
         }
     }
 
