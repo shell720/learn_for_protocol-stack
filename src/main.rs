@@ -22,7 +22,6 @@ fn main() {
 
     //tap0nic = TapDevice::open("tap0").expect("open tap0");
     let mut devices = vec![Box::new(TapDevice::open("tap0").expect("open tap0")) as Box<dyn Nic>];
-    //devices.push(Box::new(TapDevice::open("tap0").expect("open tap0")));
     stack.add_iface(0, [192, 0, 2, 2], [255, 255, 255, 0]); // devices[0] = tap0 のアドレス
     stack.add_route([192, 0, 2, 0], [255, 255, 255, 0], None, 0); // 直結網
 
@@ -33,10 +32,12 @@ fn main() {
 
     send_echo_request(&stack, &mut devices, [127, 0, 0, 1]).expect("send_echo_request failed");
     loop {
+        let mut did_something = false;
         for i in 0..devices.len() {
             // 失敗したパケット1個でスタックは死なない。記録して継続する（本物のスタックの挙動）
-            match devices[i].poll() {
+            match devices[i].try_recv() {
                 Ok(Some(frame)) => {
+                    did_something = true;
                     // 失敗したパケット1個でスタックは死なない。記録して継続する（本物のスタックの挙動）
                     if let Err(e) =
                         dispatcher(&mut stack, &mut devices, i, frame.metadata, &frame.bytes)
@@ -47,6 +48,16 @@ fn main() {
                 Ok(None) => {}
                 Err(e) => println!("poll error: {e}"),
             };
+        }
+
+        if !did_something{
+            let mut fds = [libc::pollfd{
+                fd: devices[0].get_fd().unwrap(),
+                events: libc::POLLIN,
+                revents: 0
+            }];
+            unsafe{libc::poll(fds.as_mut_ptr(), 1, -1);};
+            
         }
     }
 }
@@ -269,7 +280,8 @@ trait Nic {
     ) -> std::io::Result<Frame>;
     fn mac(&self) -> Option<[u8; 6]>;
     fn needs_mac(&self) -> bool; // 宛先MACの解決（ARP）が要るデバイスか。Ethernet系のみ true。loopback等のNOARPは false
-    fn poll(&mut self) -> std::io::Result<Option<Frame>>;
+    fn try_recv(&mut self) -> std::io::Result<Option<Frame>>;
+    fn get_fd(&self) -> Option<std::os::fd::RawFd>;
 }
 
 struct TapDevice {
@@ -338,7 +350,7 @@ impl Nic for TapDevice {
         true // Ethernet: 宛先MACをARPで解決する必要がある
     }
 
-    fn poll(&mut self) -> std::io::Result<Option<Frame>> {
+    fn try_recv(&mut self) -> std::io::Result<Option<Frame>> {
         let mut buf = [0u8; 1514];
 
         let n = match self.tuntap_file.read(&mut buf) {
@@ -358,6 +370,10 @@ impl Nic for TapDevice {
             metadata: ethertype, // ethertypeを復号してFrameのメタデータへ（skb->protocol 相当）
             bytes: buf[14..n].to_vec(), // Ethernetヘッダを剥がした中身
         }))
+    }
+
+    fn get_fd(&self) -> Option<std::os::fd::RawFd>{
+        Some(self.tuntap_file.as_raw_fd())
     }
 }
 
@@ -398,8 +414,12 @@ impl Nic for LoopbackDevice {
         false // NOARP: 宛先は常に自分なので解決という概念自体が無い
     }
 
-    fn poll(&mut self) -> std::io::Result<Option<Frame>> {
+    fn try_recv(&mut self) -> std::io::Result<Option<Frame>> {
         Ok(self.queue.pop_front()) // キューから出すだけ。絶対ブロックしない
+    }
+
+    fn get_fd(&self) -> Option<std::os::fd::RawFd>{
+        None
     }
 }
 
