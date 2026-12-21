@@ -23,46 +23,51 @@ fn main() {
     let mut devices = vec![Box::new(TapDevice::open("tap0").expect("open tap0")) as Box<dyn Nic>];
     stack.add_iface(0, [192, 0, 2, 2], [255, 255, 255, 0]); // devices[0] = tap0 のアドレス
     stack.add_route([192, 0, 2, 0], [255, 255, 255, 0], None, 0); // 直結網
-    
+
     //let mut devices = vec![Box::new(LoopbackDevice::new()) as Box<dyn Nic>];
     devices.push(Box::new(LoopbackDevice::new()));
     stack.add_iface(1, [127, 0, 0, 1], [255, 0, 0, 0]); // devices[1] = lo のアドレス
     stack.add_route([127, 0, 0, 0], [255, 0, 0, 0], None, 1); // 直結網
 
-    send_echo_request(&stack, &mut devices, [127, 0, 0, 1])
-        .expect("send_echo_request failed");
-        loop {
-            let mut did_something = false;
-            for i in 0..devices.len() {
-                // 失敗したパケット1個でスタックは死なない。記録して継続する（本物のスタックの挙動）
-                match devices[i].try_recv() {
-                    Ok(Some(frame)) => {
-                        did_something = true;
-                        stack.rx_queue.push_back((i, frame));
-                    }
-                    Ok(None) => {}
-                    Err(e) => println!("poll error: {e}"),
-                };
-            }
-    
-            while let Some((dev_idx, frame)) = stack.rx_queue.pop_front() {
-                // 失敗したパケット1個でスタックは死なない。記録して継続する（本物のスタックの挙動）
-                if let Err(e) = dispatcher(&mut stack, &mut devices, dev_idx, frame.metadata, &frame.bytes) {
-                    println!("dispatch error: {e}");
+    send_echo_request(&stack, &mut devices, [127, 0, 0, 1]).expect("send_echo_request failed");
+    loop {
+        let mut did_something = false;
+        for i in 0..devices.len() {
+            // 失敗したパケット1個でスタックは死なない。記録して継続する（本物のスタックの挙動）
+            match devices[i].try_recv() {
+                Ok(Some(frame)) => {
+                    did_something = true;
+                    stack.rx_queue.push_back((i, frame));
                 }
-            }
-    
-            if !did_something {
-                let mut fds = [libc::pollfd {
-                    fd: devices[0].get_fd().unwrap(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                }];
-                unsafe {
-                    libc::poll(fds.as_mut_ptr(), 1, -1);
-                };
+                Ok(None) => {}
+                Err(e) => println!("poll error: {e}"),
+            };
+        }
+
+        while let Some((dev_idx, frame)) = stack.rx_queue.pop_front() {
+            // 失敗したパケット1個でスタックは死なない。記録して継続する（本物のスタックの挙動）
+            if let Err(e) = dispatcher(
+                &mut stack,
+                &mut devices,
+                dev_idx,
+                frame.metadata,
+                &frame.bytes,
+            ) {
+                println!("dispatch error: {e}");
             }
         }
+
+        if !did_something {
+            let mut fds = [libc::pollfd {
+                fd: devices[0].get_fd().unwrap(),
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            unsafe {
+                libc::poll(fds.as_mut_ptr(), 1, -1);
+            };
+        }
+    }
 }
 
 /// テスト用: ICMP Echo Requestを作って dst に送る。
