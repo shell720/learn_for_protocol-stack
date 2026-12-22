@@ -3,11 +3,10 @@ use crate::icmp::icmp_request;
 use crate::ip::{IP_PROTOCOL_ICMP, ip_input, ip_output};
 use crate::stack::{Stack, dispatcher};
 use libc;
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex, Condvar};
-use std::thread;
 use std::collections::VecDeque;
-
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 
 mod arp;
 mod device;
@@ -17,19 +16,20 @@ mod stack;
 mod util;
 
 fn main() {
+    let rx_q = Arc::new((
+        Mutex::new(VecDeque::<(usize, Frame)>::new()),
+        Condvar::new(),
+    ));
+
     let devices = Arc::new(Mutex::new(vec![
         Box::new(TapDevice::open("tap0").expect("open tap0")) as Box<dyn Nic>,
     ]));
     devices
         .lock()
         .unwrap()
-        .push(Box::new(LoopbackDevice::new()));
+        .push(Box::new(LoopbackDevice::new(Arc::clone(&rx_q), 1)));
     let tap_fd = devices.lock().unwrap()[0].get_fd().unwrap();
 
-    let rx_q = Arc::new((
-        Mutex::new(VecDeque::<(usize, Frame)>::new()),
-        Condvar::new(),
-    ));
     let mut stack = Stack::new();
     stack.register(crate::device::ETHER_TYPE_ARP, crate::arp::arp_input);
     stack.register(crate::device::ETHER_TYPE_IPV4, ip_input);
@@ -122,7 +122,7 @@ fn _main_mpsc() {
     let (tx, rx) = mpsc::channel::<(usize, Frame)>();
     let devices = Arc::new(Mutex::new(vec![
         Box::new(TapDevice::open("tap0").expect("open tap0")) as Box<dyn Nic>,
-        Box::new(LoopbackDevice::new()),
+        //Box::new(LoopbackDevice::new()),
     ]));
     let tap_fd = devices.lock().unwrap()[0].get_fd().unwrap(); //poll中に、fdをlockしないようにCopyしておく
 

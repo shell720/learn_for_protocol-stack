@@ -4,6 +4,8 @@ use std::fs::OpenOptions;
 use std::io::Read;
 use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::sync::{Arc, Condvar, Mutex};
+
 
 pub const ETHER_TYPE_ARP: u16 = 0x0806;
 pub const ETHER_TYPE_IPV4: u16 = 0x0800;
@@ -148,21 +150,25 @@ impl Nic for TapDevice {
 }
 
 pub struct LoopbackDevice {
-    queue: VecDeque<Frame>,
+    //queue: VecDeque<Frame>,
+    queue: Arc<(Mutex<VecDeque<(usize, Frame)>>, Condvar)>, //pollはtapdeviceのみのため、txしたら再度処理側が走るようにする
+    dev_idx: usize,
 }
 
 impl LoopbackDevice {
-    pub fn new() -> Self {
-        LoopbackDevice {
-            queue: VecDeque::new(),
-        }
+    pub fn new(queue: Arc<(Mutex<VecDeque<(usize, Frame)>>, Condvar)>, dev_idx: usize) -> Self {
+        LoopbackDevice { queue, dev_idx }
     }
 }
 
 impl Nic for LoopbackDevice {
     fn tx(&mut self, pkt: &Frame) -> std::io::Result<()> {
         // キューに積む。永遠に失敗しない（宛先は常に自分）
-        self.queue.push_back(pkt.clone());
+        //self.queue.push_back(pkt.clone());
+        let (queue, condv) = &*self.queue;
+        queue.lock().unwrap().push_back((self.dev_idx, pkt.clone()));
+        condv.notify_one();
+
         Ok(())
     }
     fn build_l2(
@@ -185,7 +191,7 @@ impl Nic for LoopbackDevice {
     }
 
     fn try_recv(&mut self) -> std::io::Result<Option<Frame>> {
-        Ok(self.queue.pop_front()) // キューから出すだけ。絶対ブロックしない
+        Ok(None) // キューから出すだけ。絶対ブロックしない
     }
 
     fn get_fd(&self) -> Option<std::os::fd::RawFd> {
