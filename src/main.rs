@@ -4,8 +4,10 @@ use crate::ip::{IP_PROTOCOL_ICMP, ip_input, ip_output};
 use crate::stack::{Stack, dispatcher};
 use libc;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Condvar};
 use std::thread;
+use std::collections::VecDeque;
+
 
 mod arp;
 mod device;
@@ -15,57 +17,92 @@ mod stack;
 mod util;
 
 fn main() {
+    let devices = Arc::new(Mutex::new(vec![
+        Box::new(TapDevice::open("tap0").expect("open tap0")) as Box<dyn Nic>,
+    ]));
+    devices
+        .lock()
+        .unwrap()
+        .push(Box::new(LoopbackDevice::new()));
+    let tap_fd = devices.lock().unwrap()[0].get_fd().unwrap();
+
+    let rx_q = Arc::new((
+        Mutex::new(VecDeque::<(usize, Frame)>::new()),
+        Condvar::new(),
+    ));
     let mut stack = Stack::new();
     stack.register(crate::device::ETHER_TYPE_ARP, crate::arp::arp_input);
     stack.register(crate::device::ETHER_TYPE_IPV4, ip_input);
-
     //tap0nic = TapDevice::open("tap0").expect("open tap0");
-    let mut devices = vec![Box::new(TapDevice::open("tap0").expect("open tap0")) as Box<dyn Nic>];
+    //let mut devices = vec![Box::new(TapDevice::open("tap0").expect("open tap0")) as Box<dyn Nic>];
     stack.add_iface(0, [192, 0, 2, 2], [255, 255, 255, 0]); // devices[0] = tap0 のアドレス
     stack.add_route([192, 0, 2, 0], [255, 255, 255, 0], None, 0); // 直結網
-
-    //let mut devices = vec![Box::new(LoopbackDevice::new()) as Box<dyn Nic>];
-    devices.push(Box::new(LoopbackDevice::new()));
     stack.add_iface(1, [127, 0, 0, 1], [255, 0, 0, 0]); // devices[1] = lo のアドレス
     stack.add_route([127, 0, 0, 0], [255, 0, 0, 0], None, 1); // 直結網
 
-    send_echo_request(&stack, &mut devices, [127, 0, 0, 1]).expect("send_echo_request failed");
-    loop {
-        let mut did_something = false;
-        for i in 0..devices.len() {
-            // 失敗したパケット1個でスタックは死なない。記録して継続する（本物のスタックの挙動）
-            match devices[i].try_recv() {
-                Ok(Some(frame)) => {
-                    did_something = true;
-                    stack.rx_queue.push_back((i, frame));
-                }
-                Ok(None) => {}
-                Err(e) => println!("poll error: {e}"),
-            };
-        }
+    send_echo_request(&stack, &mut devices.lock().unwrap(), [127, 0, 0, 1])
+        .expect("send_echo_request failed");
 
-        while let Some((dev_idx, frame)) = stack.rx_queue.pop_front() {
-            // 失敗したパケット1個でスタックは死なない。記録して継続する（本物のスタックの挙動）
-            if let Err(e) = dispatcher(
-                &mut stack,
-                &mut devices,
-                dev_idx,
-                frame.metadata,
-                &frame.bytes,
-            ) {
-                println!("dispatch error: {e}");
-            }
-        }
+    let devices_a = Arc::clone(&devices);
+    let rx_q_a = Arc::clone(&rx_q);
 
-        if !did_something {
-            let mut fds = [libc::pollfd {
-                fd: devices[0].get_fd().unwrap(),
-                events: libc::POLLIN,
-                revents: 0,
-            }];
+    // 受信側
+    thread::spawn(move || {
+        let mut fds = [libc::pollfd {
+            fd: tap_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let (queue, condv) = &*rx_q_a;
+
+        loop {
+            let mut did_push = false;
+
             unsafe {
                 libc::poll(fds.as_mut_ptr(), 1, -1);
             };
+
+            let mut devices = devices_a.lock().unwrap();
+            for i in 0..devices.len() {
+                match devices[i].try_recv() {
+                    Ok(Some(frame)) => {
+                        queue.lock().unwrap().push_back((i, frame));
+                        did_push = true;
+                    }
+                    Ok(None) => {}
+                    Err(e) => println!("poll error: {e}"),
+                };
+            }
+            drop(devices); //不要なLockは早めに外す
+
+            if did_push {
+                // device一周してqueueが空じゃなさそうならnotifyで知らせてあげる
+                condv.notify_one();
+            }
+        }
+    });
+
+    // 処理スレッド
+    loop {
+        // queueになんかあるなら、振り分けする
+        // 送信しきったら寝る（condvar使う
+        let (dev_idx, frame) = {
+            let (queue, condv) = &*rx_q;
+            let mut q = queue.lock().unwrap();
+            while q.is_empty() {
+                q = condv.wait(q).unwrap();
+            }
+            q.pop_front().unwrap()
+        }; // ここで、queueのlockは終わらせておく。
+
+        if let Err(e) = dispatcher(
+            &mut stack,
+            &mut devices.lock().unwrap(),
+            dev_idx,
+            frame.metadata,
+            &frame.bytes,
+        ) {
+            println!("dispatch error: {e}");
         }
     }
 }

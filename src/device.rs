@@ -127,7 +127,7 @@ impl Nic for TapDevice {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
             Err(e) => return Err(e),
-        };
+        }; // 送信しきったら寝る
 
         if n < 14 {
             return Ok(None); // 短いフレームは読み飛ばす
